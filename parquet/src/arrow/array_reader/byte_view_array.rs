@@ -222,6 +222,7 @@ pub enum ByteViewArrayDecoder {
     Dictionary(ByteViewArrayDecoderDictionary),
     DeltaLength(ByteViewArrayDecoderDeltaLength),
     DeltaByteArray(ByteViewArrayDecoderDelta),
+    Frse(Box<ByteViewArrayDecoderFrse>),
 }
 
 impl ByteViewArrayDecoder {
@@ -232,31 +233,35 @@ impl ByteViewArrayDecoder {
         num_values: Option<usize>,
         validate_utf8: bool,
     ) -> Result<Self> {
-        let decoder = match encoding {
-            Encoding::PLAIN => ByteViewArrayDecoder::Plain(ByteViewArrayDecoderPlain::new(
-                data,
-                num_levels,
-                num_values,
-                validate_utf8,
-            )),
-            Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
-                ByteViewArrayDecoder::Dictionary(ByteViewArrayDecoderDictionary::new(
-                    data, num_levels, num_values,
-                )?)
-            }
-            Encoding::DELTA_LENGTH_BYTE_ARRAY => ByteViewArrayDecoder::DeltaLength(
-                ByteViewArrayDecoderDeltaLength::new(data, validate_utf8)?,
-            ),
-            Encoding::DELTA_BYTE_ARRAY => ByteViewArrayDecoder::DeltaByteArray(
-                ByteViewArrayDecoderDelta::new(data, validate_utf8)?,
-            ),
-            _ => {
-                return Err(general_err!(
-                    "unsupported encoding for byte array: {}",
-                    encoding
-                ));
-            }
-        };
+        let decoder =
+            match encoding {
+                Encoding::PLAIN => ByteViewArrayDecoder::Plain(ByteViewArrayDecoderPlain::new(
+                    data,
+                    num_levels,
+                    num_values,
+                    validate_utf8,
+                )),
+                Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
+                    ByteViewArrayDecoder::Dictionary(ByteViewArrayDecoderDictionary::new(
+                        data, num_levels, num_values,
+                    )?)
+                }
+                Encoding::DELTA_LENGTH_BYTE_ARRAY => ByteViewArrayDecoder::DeltaLength(
+                    ByteViewArrayDecoderDeltaLength::new(data, validate_utf8)?,
+                ),
+                Encoding::DELTA_BYTE_ARRAY => ByteViewArrayDecoder::DeltaByteArray(
+                    ByteViewArrayDecoderDelta::new(data, validate_utf8)?,
+                ),
+                Encoding::FRSE => ByteViewArrayDecoder::Frse(Box::new(
+                    ByteViewArrayDecoderFrse::new(data, num_levels, num_values, validate_utf8)?,
+                )),
+                _ => {
+                    return Err(general_err!(
+                        "unsupported encoding for byte array: {}",
+                        encoding
+                    ));
+                }
+            };
 
         Ok(decoder)
     }
@@ -277,6 +282,7 @@ impl ByteViewArrayDecoder {
             }
             ByteViewArrayDecoder::DeltaLength(d) => d.read(out, len),
             ByteViewArrayDecoder::DeltaByteArray(d) => d.read(out, len),
+            ByteViewArrayDecoder::Frse(d) => d.read(out, len),
         }
     }
 
@@ -291,6 +297,7 @@ impl ByteViewArrayDecoder {
             }
             ByteViewArrayDecoder::DeltaLength(d) => d.skip(len),
             ByteViewArrayDecoder::DeltaByteArray(d) => d.skip(len),
+            ByteViewArrayDecoder::Frse(d) => d.skip(len),
         }
     }
 }
@@ -763,6 +770,108 @@ impl ByteViewArrayDecoderDelta {
 
     fn skip(&mut self, to_skip: usize) -> Result<usize> {
         self.decoder.skip(to_skip)
+    }
+}
+
+/// Decoder from [`Encoding::FRSE`] to [`ViewBuffer`]
+pub struct ByteViewArrayDecoderFrse {
+    block: frse::FrseBlock,
+    offset: usize,
+    validate_utf8: bool,
+    offsets_scratch: Vec<u32>,
+    codec_scratch: frse::CodecScratch,
+}
+
+impl ByteViewArrayDecoderFrse {
+    fn new(
+        data: Bytes,
+        num_levels: usize,
+        num_values: Option<usize>,
+        validate_utf8: bool,
+    ) -> Result<Self> {
+        let max_rows = num_values.unwrap_or(num_levels);
+        let rows_max = u32::try_from(max_rows).unwrap_or(u32::MAX);
+        let options = frse::ReadOptions::new().with_rows_max(rows_max);
+        let block = frse::FrseBlock::from_bytes(&data, &options)
+            .map_err(|e| general_err!("Invalid FRSE page: {e}"))?;
+        let row_count = block.row_count() as usize;
+        if let Some(expected) = num_values {
+            if row_count != expected {
+                return Err(general_err!(
+                    "Invalid FRSE page: expected {} values, got {}",
+                    expected,
+                    row_count
+                ));
+            }
+        } else if row_count > num_levels {
+            return Err(general_err!(
+                "Invalid FRSE page: block row_count {} exceeds num_levels {}",
+                row_count,
+                num_levels
+            ));
+        }
+        Ok(Self {
+            block,
+            offset: 0,
+            validate_utf8,
+            offsets_scratch: Vec::new(),
+            codec_scratch: frse::CodecScratch::new(),
+        })
+    }
+
+    fn read(&mut self, output: &mut ViewBuffer, len: usize) -> Result<usize> {
+        let remaining = (self.block.row_count() as usize).saturating_sub(self.offset);
+        let to_read = len.min(remaining);
+        if to_read == 0 {
+            return Ok(0);
+        }
+
+        let start = u32::try_from(self.offset)
+            .map_err(|_| general_err!("Invalid FRSE page: row offset overflow"))?;
+        let end = u32::try_from(self.offset + to_read)
+            .map_err(|_| general_err!("Invalid FRSE page: row offset overflow"))?;
+
+        let mut data = Vec::new();
+        self.block
+            .decode()
+            .with_scratch(&mut self.codec_scratch)
+            .range(start..end, &mut data, &mut self.offsets_scratch)
+            .map_err(|e| general_err!("FRSE decode error: {e}"))?;
+
+        if self.validate_utf8 {
+            for pair in self.offsets_scratch.windows(2) {
+                let s = pair[0] as usize;
+                let e = pair[1] as usize;
+                check_utf8_value_start(&data[s..e])?;
+            }
+            check_valid_utf8(&data)?;
+        }
+
+        let buffer_id = output.buffers.len() as u32;
+        let mut needs_buffer = false;
+        output.views.reserve(to_read);
+        for pair in self.offsets_scratch.windows(2) {
+            let s = pair[0] as usize;
+            let e = pair[1] as usize;
+            let bytes = &data[s..e];
+            if bytes.len() > 12 {
+                needs_buffer = true;
+            }
+            output.views.push(make_view(bytes, buffer_id, pair[0]));
+        }
+        if needs_buffer {
+            let actual_block_id = output.append_block(Buffer::from_vec(data));
+            assert_eq!(actual_block_id, buffer_id);
+        }
+        self.offset += to_read;
+        Ok(to_read)
+    }
+
+    fn skip(&mut self, to_skip: usize) -> Result<usize> {
+        let remaining = (self.block.row_count() as usize).saturating_sub(self.offset);
+        let skipped = to_skip.min(remaining);
+        self.offset += skipped;
+        Ok(skipped)
     }
 }
 

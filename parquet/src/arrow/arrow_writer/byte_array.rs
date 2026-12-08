@@ -132,6 +132,12 @@ enum FallbackEncoderImpl {
         prefix_lengths: Box<DeltaBitPackEncoder<Int32Type>>,
         suffix_lengths: Box<DeltaBitPackEncoder<Int32Type>>,
     },
+    Frse {
+        values: Vec<u8>,
+        offsets: Vec<i64>,
+        codec: frse::FrseCodec,
+        scratch: Box<frse::CodecScratch>,
+    },
 }
 
 impl FallbackEncoder {
@@ -157,6 +163,12 @@ impl FallbackEncoder {
                 last_value: vec![],
                 prefix_lengths: Box::new(DeltaBitPackEncoder::new()),
                 suffix_lengths: Box::new(DeltaBitPackEncoder::new()),
+            },
+            Encoding::FRSE => FallbackEncoderImpl::Frse {
+                values: vec![],
+                offsets: vec![0],
+                codec: frse::FrseCodec::default(),
+                scratch: Box::new(frse::CodecScratch::new()),
             },
             _ => {
                 return Err(general_err!(
@@ -221,6 +233,20 @@ impl FallbackEncoder {
                     self.variable_length_bytes += value.len() as i64;
                 }
             }
+            FallbackEncoderImpl::Frse {
+                values: buf,
+                offsets,
+                ..
+            } => {
+                offsets.reserve(indices.len());
+                for &idx in indices {
+                    let value = values.value(idx);
+                    let value = value.as_ref();
+                    buf.extend_from_slice(value);
+                    offsets.push(buf.len() as i64);
+                    self.variable_length_bytes += value.len() as i64;
+                }
+            }
         }
     }
 
@@ -244,6 +270,9 @@ impl FallbackEncoder {
                     + prefix_lengths.estimated_data_encoded_size()
                     + suffix_lengths.estimated_data_encoded_size()
             }
+            FallbackEncoderImpl::Frse {
+                values, offsets, ..
+            } => values.len() + offsets.len().saturating_sub(1),
         }
     }
 
@@ -280,6 +309,23 @@ impl FallbackEncoder {
                 buffer.clear();
                 last_value.clear();
                 (out, Encoding::DELTA_BYTE_ARRAY)
+            }
+            FallbackEncoderImpl::Frse {
+                values,
+                offsets,
+                codec,
+                scratch,
+            } => {
+                let input = frse::EncodeInput::offsets(values, offsets);
+                let options = frse::EncodeOptions::new().with_scratch(scratch);
+                let block = codec
+                    .encode_with(input, options)
+                    .map_err(|e| general_err!("FRSE encode error: {e}"))?;
+                let out = block.to_bytes();
+                values.clear();
+                offsets.clear();
+                offsets.push(0);
+                (out, Encoding::FRSE)
             }
         };
 

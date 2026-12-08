@@ -2668,3 +2668,133 @@ fn test_decimal() {
     test_decimal_roundtrip::<Decimal128Type>();
     test_decimal_roundtrip::<Decimal256Type>();
 }
+
+#[test]
+fn test_frse_encoding_roundtrip() {
+    use arrow_array::{
+        BinaryArray, BinaryViewArray, LargeBinaryArray, LargeStringArray, StringArray,
+        StringViewArray,
+    };
+    use parquet::file::properties::WriterVersion;
+
+    let n = 256;
+    let utf8: StringArray = (0..n)
+        .map(|i| {
+            if i % 7 == 0 {
+                None
+            } else if i % 13 == 0 {
+                Some(String::new())
+            } else {
+                Some(format!("https://shop.example.com/products/item-{i:05}"))
+            }
+        })
+        .collect();
+    let large_utf8: LargeStringArray = (0..n)
+        .map(|i| {
+            if i % 5 == 0 {
+                None
+            } else {
+                Some(format!("{i:08x}-7b4d-4e21-9a0c-5d8e{i:08x}"))
+            }
+        })
+        .collect();
+    let binary: BinaryArray = (0..n)
+        .map(|i| {
+            if i % 11 == 0 {
+                None
+            } else {
+                Some(vec![0u8, (i % 251) as u8, 0xff, 0xfe, (i / 251) as u8])
+            }
+        })
+        .collect();
+    let large_binary: LargeBinaryArray = (0..n)
+        .map(|i| {
+            if i % 9 == 0 {
+                None
+            } else {
+                Some(format!("bin-payload-{:04}", i % 8).into_bytes())
+            }
+        })
+        .collect();
+    let utf8_view: StringViewArray = (0..n)
+        .map(|i| {
+            if i % 6 == 0 {
+                None
+            } else if i % 2 == 0 {
+                Some(format!("short-{i}"))
+            } else {
+                Some(format!(
+                    "https://long-view.example.com/checkout/order-{i:06}"
+                ))
+            }
+        })
+        .collect();
+    let binary_view: BinaryViewArray = (0..n)
+        .map(|i| {
+            if i % 8 == 0 {
+                None
+            } else if i % 2 == 0 {
+                Some(vec![1u8, 2, 3, (i % 255) as u8])
+            } else {
+                Some(format!("longer-binary-view-entry-{i:06}").into_bytes())
+            }
+        })
+        .collect();
+    let all_null: StringArray = StringArray::new_null(n);
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("utf8", ArrowDataType::Utf8, true),
+        Field::new("large_utf8", ArrowDataType::LargeUtf8, true),
+        Field::new("binary", ArrowDataType::Binary, true),
+        Field::new("large_binary", ArrowDataType::LargeBinary, true),
+        Field::new("utf8_view", ArrowDataType::Utf8View, true),
+        Field::new("binary_view", ArrowDataType::BinaryView, true),
+        Field::new("all_null", ArrowDataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(utf8),
+            Arc::new(large_utf8),
+            Arc::new(binary),
+            Arc::new(large_binary),
+            Arc::new(utf8_view),
+            Arc::new(binary_view),
+            Arc::new(all_null),
+        ],
+    )
+    .unwrap();
+
+    for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+        let props = WriterProperties::builder()
+            .set_writer_version(version)
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::FRSE)
+            .set_data_page_size_limit(512)
+            .build();
+
+        let mut buffer = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let metadata = writer.close().unwrap();
+
+        assert_eq!(metadata.num_row_groups(), 1);
+        for col in metadata.row_group(0).columns() {
+            assert!(
+                col.encodings().any(|e| e == Encoding::FRSE),
+                "column {} missing FRSE encoding in {:?}",
+                col.column_descr().name(),
+                col.encodings().collect::<Vec<_>>()
+            );
+        }
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buffer))
+            .unwrap()
+            .with_batch_size(37)
+            .build()
+            .unwrap();
+        let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
+        let actual = arrow::compute::concat_batches(&batch.schema(), &batches).unwrap();
+        assert_eq!(actual, batch);
+    }
+}

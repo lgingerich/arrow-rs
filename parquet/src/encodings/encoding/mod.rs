@@ -20,10 +20,12 @@ pub use alp_encoder::AlpEncoder;
 pub use byte_stream_split_encoder::{ByteStreamSplitEncoder, VariableWidthByteStreamSplitEncoder};
 use bytes::Bytes;
 pub use dict_encoder::DictEncoder;
+pub use frse_encoder::FrseEncoder;
 
 mod alp_encoder;
 mod byte_stream_split_encoder;
 mod dict_encoder;
+mod frse_encoder;
 
 // ----------------------------------------------------------------------
 // Encoders
@@ -170,6 +172,12 @@ pub(crate) mod private {
                     T::get_physical_type()
                 ));
             }
+            Encoding::FRSE => {
+                return Err(unsupported_column_encoding(
+                    encoding,
+                    T::get_physical_type(),
+                ));
+            }
             #[expect(deprecated, reason = "BIT_PACKED is the encoding we reject here")]
             e @ Encoding::BIT_PACKED => return Err(nyi_err!("Encoding {} is not supported", e)),
         };
@@ -180,7 +188,22 @@ pub(crate) mod private {
     impl GetEncoder for i32 {}
     impl GetEncoder for i64 {}
     impl GetEncoder for Int96 {}
-    impl GetEncoder for ByteArray {}
+    impl GetEncoder for ByteArray {
+        #[expect(
+            private_interfaces,
+            reason = "this trait is not nameable outside the crate"
+        )]
+        fn get_encoder<T: DataType<T = Self>>(
+            descr: &ColumnDescPtr,
+            encoding: Encoding,
+            options: Option<&ResolvedColumnProperties>,
+        ) -> Result<Box<dyn Encoder<T>>> {
+            match encoding {
+                Encoding::FRSE => Ok(Box::new(FrseEncoder::new())),
+                _ => get_encoder_default(descr, encoding, options),
+            }
+        }
+    }
     impl GetEncoder for FixedLenByteArray {}
 
     impl GetEncoder for f32 {
@@ -1215,6 +1238,7 @@ mod tests {
             Encoding::DELTA_BYTE_ARRAY,
             Encoding::BYTE_STREAM_SPLIT,
             Encoding::ALP,
+            Encoding::FRSE,
         ];
         for physical in [
             Type::BOOLEAN,
@@ -1241,6 +1265,7 @@ mod tests {
                     Encoding::PLAIN,
                     Encoding::DELTA_LENGTH_BYTE_ARRAY,
                     Encoding::DELTA_BYTE_ARRAY,
+                    Encoding::FRSE,
                 ],
                 Type::FIXED_LEN_BYTE_ARRAY => &[
                     Encoding::PLAIN,
@@ -1358,6 +1383,7 @@ mod tests {
         ByteArrayType::test(Encoding::PLAIN_DICTIONARY, TEST_SET_SIZE, -1);
         ByteArrayType::test(Encoding::DELTA_LENGTH_BYTE_ARRAY, TEST_SET_SIZE, -1);
         ByteArrayType::test(Encoding::DELTA_BYTE_ARRAY, TEST_SET_SIZE, -1);
+        ByteArrayType::test(Encoding::FRSE, TEST_SET_SIZE, -1);
     }
 
     #[test]

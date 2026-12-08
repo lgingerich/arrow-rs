@@ -179,11 +179,17 @@ impl RoundTripTest {
         });
 
         let encodings = match values.data_type() {
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary => {
+            DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::Utf8View
+            | DataType::BinaryView => {
                 vec![
                     Encoding::PLAIN,
                     Encoding::DELTA_BYTE_ARRAY,
                     Encoding::DELTA_LENGTH_BYTE_ARRAY,
+                    Encoding::FRSE,
                 ]
             }
             DataType::Int64

@@ -15,7 +15,7 @@ use crate::data_type::Int32Type;
 use crate::encodings::decoding::{Decoder, DeltaBitPackDecoder};
 use crate::errors::{ParquetError, Result};
 use crate::schema::types::ColumnDescPtr;
-use crate::util::utf8::check_utf8_value_start;
+use crate::util::utf8::{check_utf8_value_start, check_valid_utf8};
 use arrow_array::{
     Array, ArrayRef, BinaryArray, Decimal128Array, Decimal256Array, OffsetSizeTrait,
 };
@@ -265,6 +265,7 @@ pub enum ByteArrayDecoder {
     Dictionary(ByteArrayDecoderDictionary),
     DeltaLength(ByteArrayDecoderDeltaLength),
     DeltaByteArray(ByteArrayDecoderDelta),
+    Frse(Box<ByteArrayDecoderFrse>),
 }
 
 impl ByteArrayDecoder {
@@ -291,6 +292,12 @@ impl ByteArrayDecoder {
             Encoding::DELTA_BYTE_ARRAY => {
                 ByteArrayDecoder::DeltaByteArray(ByteArrayDecoderDelta::new(data, validate_utf8)?)
             }
+            Encoding::FRSE => ByteArrayDecoder::Frse(Box::new(ByteArrayDecoderFrse::new(
+                data,
+                num_levels,
+                num_values,
+                validate_utf8,
+            )?)),
             _ => {
                 return Err(general_err!(
                     "unsupported encoding for byte array: {}",
@@ -319,6 +326,7 @@ impl ByteArrayDecoder {
             }
             ByteArrayDecoder::DeltaLength(d) => d.read(out, len),
             ByteArrayDecoder::DeltaByteArray(d) => d.read(out, len),
+            ByteArrayDecoder::Frse(d) => d.read(out, len),
         }
     }
 
@@ -338,6 +346,7 @@ impl ByteArrayDecoder {
             }
             ByteArrayDecoder::DeltaLength(d) => d.skip(len),
             ByteArrayDecoder::DeltaByteArray(d) => d.skip(len),
+            ByteArrayDecoder::Frse(d) => d.skip(len),
         }
     }
 }
@@ -587,6 +596,115 @@ impl ByteArrayDecoderDelta {
 
     fn skip(&mut self, to_skip: usize) -> Result<usize> {
         self.decoder.skip(to_skip)
+    }
+}
+
+/// Decoder from [`Encoding::FRSE`] to [`OffsetBuffer`]
+pub struct ByteArrayDecoderFrse {
+    block: frse::FrseBlock,
+    offset: usize,
+    validate_utf8: bool,
+    data_scratch: Vec<u8>,
+    offsets_scratch: Vec<u32>,
+    codec_scratch: frse::CodecScratch,
+}
+
+impl ByteArrayDecoderFrse {
+    fn new(
+        data: Bytes,
+        num_levels: usize,
+        num_values: Option<usize>,
+        validate_utf8: bool,
+    ) -> Result<Self> {
+        let max_rows = num_values.unwrap_or(num_levels);
+        let rows_max = u32::try_from(max_rows).unwrap_or(u32::MAX);
+        let options = frse::ReadOptions::new().with_rows_max(rows_max);
+        let block = frse::FrseBlock::from_bytes(&data, &options)
+            .map_err(|e| general_err!("Invalid FRSE page: {e}"))?;
+        let row_count = block.row_count() as usize;
+        if let Some(expected) = num_values {
+            if row_count != expected {
+                return Err(general_err!(
+                    "Invalid FRSE page: expected {} values, got {}",
+                    expected,
+                    row_count
+                ));
+            }
+        } else if row_count > num_levels {
+            return Err(general_err!(
+                "Invalid FRSE page: block row_count {} exceeds num_levels {}",
+                row_count,
+                num_levels
+            ));
+        }
+        Ok(Self {
+            block,
+            offset: 0,
+            validate_utf8,
+            data_scratch: Vec::new(),
+            offsets_scratch: Vec::new(),
+            codec_scratch: frse::CodecScratch::new(),
+        })
+    }
+
+    fn read<I: OffsetSizeTrait>(
+        &mut self,
+        output: &mut OffsetBuffer<I>,
+        len: usize,
+    ) -> Result<usize> {
+        let remaining = (self.block.row_count() as usize).saturating_sub(self.offset);
+        let to_read = len.min(remaining);
+        if to_read == 0 {
+            return Ok(0);
+        }
+
+        let start = u32::try_from(self.offset)
+            .map_err(|_| general_err!("Invalid FRSE page: row offset overflow"))?;
+        let end = u32::try_from(self.offset + to_read)
+            .map_err(|_| general_err!("Invalid FRSE page: row offset overflow"))?;
+
+        self.block
+            .decode()
+            .with_scratch(&mut self.codec_scratch)
+            .range(
+                start..end,
+                &mut self.data_scratch,
+                &mut self.offsets_scratch,
+            )
+            .map_err(|e| general_err!("FRSE decode error: {e}"))?;
+
+        let initial_values_length = output.values.len();
+        let new_values_length = initial_values_length
+            .checked_add(self.data_scratch.len())
+            .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
+        I::from_usize(new_values_length)
+            .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
+
+        if self.validate_utf8 {
+            for pair in self.offsets_scratch.windows(2) {
+                let s = pair[0] as usize;
+                let e = pair[1] as usize;
+                check_utf8_value_start(&self.data_scratch[s..e])?;
+            }
+            check_valid_utf8(&self.data_scratch)?;
+        }
+
+        output.values.extend_from_slice(&self.data_scratch);
+        output.offsets.reserve(to_read);
+        for &off in &self.offsets_scratch[1..=to_read] {
+            let index_offset = I::from_usize(initial_values_length + off as usize)
+                .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
+            output.offsets.push(index_offset);
+        }
+        self.offset += to_read;
+        Ok(to_read)
+    }
+
+    fn skip(&mut self, to_skip: usize) -> Result<usize> {
+        let remaining = (self.block.row_count() as usize).saturating_sub(self.offset);
+        let skipped = to_skip.min(remaining);
+        self.offset += skipped;
+        Ok(skipped)
     }
 }
 

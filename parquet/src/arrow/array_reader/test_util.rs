@@ -68,6 +68,7 @@ pub fn byte_array_all_encodings(
             Encoding::DELTA_LENGTH_BYTE_ARRAY,
             encode_byte_array(Encoding::DELTA_LENGTH_BYTE_ARRAY, &data),
         ),
+        (Encoding::FRSE, encode_byte_array(Encoding::FRSE, &data)),
         (Encoding::PLAIN_DICTIONARY, encoded_rle.clone()),
         (Encoding::RLE_DICTIONARY, encoded_rle),
     ];

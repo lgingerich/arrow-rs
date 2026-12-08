@@ -17,12 +17,14 @@ pub use crate::encodings::decoding::alp_decoder::AlpDecoder;
 pub use crate::encodings::decoding::byte_stream_split_decoder::{
     ByteStreamSplitDecoder, VariableWidthByteStreamSplitDecoder,
 };
+pub use crate::encodings::decoding::frse_decoder::FrseDecoder;
 use crate::errors::{ParquetError, Result};
 use crate::schema::types::ColumnDescPtr;
 use crate::util::bit_util::{self, BitPacking, BitReader};
 
 pub(crate) mod alp_decoder;
 mod byte_stream_split_decoder;
+pub(crate) mod frse_decoder;
 
 pub(crate) mod private {
     use super::*;
@@ -53,7 +55,8 @@ pub(crate) mod private {
             | Encoding::DELTA_BINARY_PACKED
             | Encoding::DELTA_BYTE_ARRAY
             | Encoding::DELTA_LENGTH_BYTE_ARRAY
-            | Encoding::ALP => Err(general_err!(
+            | Encoding::ALP
+            | Encoding::FRSE => Err(general_err!(
                 "Encoding {} is not supported for type",
                 encoding
             )),
@@ -134,6 +137,7 @@ pub(crate) mod private {
                 Encoding::DELTA_LENGTH_BYTE_ARRAY => {
                     Ok(Box::new(DeltaLengthByteArrayDecoder::new()))
                 }
+                Encoding::FRSE => Ok(Box::new(FrseDecoder::new())),
                 _ => get_decoder_default(descr, encoding),
             }
         }
@@ -1362,6 +1366,7 @@ mod tests {
         create_and_check_decoder::<Int32Type>(Encoding::DELTA_BINARY_PACKED, None);
         create_and_check_decoder::<ByteArrayType>(Encoding::DELTA_LENGTH_BYTE_ARRAY, None);
         create_and_check_decoder::<ByteArrayType>(Encoding::DELTA_BYTE_ARRAY, None);
+        create_and_check_decoder::<ByteArrayType>(Encoding::FRSE, None);
         create_and_check_decoder::<BoolType>(Encoding::RLE, None);
         create_and_check_decoder::<FloatType>(Encoding::ALP, None);
         create_and_check_decoder::<DoubleType>(Encoding::ALP, None);
@@ -1390,6 +1395,10 @@ mod tests {
             Some(general_err!(
                 "Encoding DELTA_BYTE_ARRAY is not supported for type"
             )),
+        );
+        create_and_check_decoder::<Int32Type>(
+            Encoding::FRSE,
+            Some(general_err!("Encoding FRSE is not supported for type")),
         );
 
         // unsupported

@@ -131,6 +131,9 @@ enum EncodingArgs {
 
     /// Adaptive Lossless floating-Point encoding for FLOAT and DOUBLE.
     Alp,
+
+    /// Framed Residual String Encoding for BYTE_ARRAY.
+    Frse,
 }
 
 #[expect(deprecated)]
@@ -147,6 +150,7 @@ impl From<EncodingArgs> for Encoding {
             EncodingArgs::RleDictionary => Self::RLE_DICTIONARY,
             EncodingArgs::ByteStreamSplit => Self::BYTE_STREAM_SPLIT,
             EncodingArgs::Alp => Self::ALP,
+            EncodingArgs::Frse => Self::FRSE,
         }
     }
 }
@@ -197,6 +201,7 @@ fn check_encoding(column: &ColumnDescriptor, encoding: Encoding) -> Result<(), S
         Encoding::DELTA_BYTE_ARRAY => &[BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY],
         Encoding::BYTE_STREAM_SPLIT => &[INT32, INT64, FLOAT, DOUBLE, FIXED_LEN_BYTE_ARRAY],
         Encoding::ALP => &[FLOAT, DOUBLE],
+        Encoding::FRSE => &[BYTE_ARRAY],
         _ => return Ok(()),
     };
     if supported.contains(&column.physical_type()) {

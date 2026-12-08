@@ -619,7 +619,7 @@ impl ByteArrayDecoderFrse {
         let max_rows = num_values.unwrap_or(num_levels);
         let rows_max = u32::try_from(max_rows).unwrap_or(u32::MAX);
         let options = frse::ReadOptions::new().with_rows_max(rows_max);
-        let block = frse::FrseBlock::from_bytes(&data, &options)
+        let block = frse::FrseBlock::from_bytes_trusted(&data, &options)
             .map_err(|e| general_err!("Invalid FRSE page: {e}"))?;
         let row_count = block.row_count() as usize;
         if let Some(expected) = num_values {

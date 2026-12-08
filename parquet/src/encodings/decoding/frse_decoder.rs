@@ -44,7 +44,7 @@ impl<T: DataType<T = ByteArray>> Decoder<T> for FrseDecoder {
     fn set_data(&mut self, data: Bytes, num_values: usize) -> Result<()> {
         let rows_max = u32::try_from(num_values).unwrap_or(u32::MAX);
         let options = ReadOptions::new().with_rows_max(rows_max);
-        let block = FrseBlock::from_bytes(&data, &options)
+        let block = FrseBlock::from_bytes_trusted(&data, &options)
             .map_err(|e| general_err!("Invalid FRSE page: {e}"))?;
         let row_count = block.row_count() as usize;
         if row_count > num_values {

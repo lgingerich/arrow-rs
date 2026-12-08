@@ -775,11 +775,24 @@ impl ByteViewArrayDecoderDelta {
 
 /// Decoder from [`Encoding::FRSE`] to [`ViewBuffer`]
 pub struct ByteViewArrayDecoderFrse {
-    block: frse::FrseBlock,
+    state: FrseByteViewState,
     offset: usize,
-    validate_utf8: bool,
-    offsets_scratch: Vec<u32>,
-    codec_scratch: frse::CodecScratch,
+    row_count: usize,
+}
+
+enum FrseByteViewState {
+    WholeDictionary {
+        block: frse::FrseBlock,
+        dict_views: Vec<u128>,
+        dict_buffer: Option<Buffer>,
+    },
+    Framed {
+        block: frse::FrseBlock,
+        validate_utf8: bool,
+        data_scratch: Vec<u8>,
+        offsets_scratch: Vec<u32>,
+        codec_scratch: frse::CodecScratch,
+    },
 }
 
 impl ByteViewArrayDecoderFrse {
@@ -810,17 +823,66 @@ impl ByteViewArrayDecoderFrse {
                 num_levels
             ));
         }
+
+        let state = if let Some(export) = block.as_whole_dictionary() {
+            let dict_data = export.dictionary_data();
+            let dict_offsets = export.dictionary_offsets();
+            if validate_utf8 {
+                for pair in dict_offsets.windows(2) {
+                    let s = pair[0] as usize;
+                    let e = pair[1] as usize;
+                    check_utf8_value_start(&dict_data[s..e])?;
+                }
+                check_valid_utf8(dict_data)?;
+            }
+
+            let mut dict_views = Vec::with_capacity(export.dictionary_count() as usize);
+            let mut any_long = false;
+            for pair in dict_offsets.windows(2) {
+                let s = pair[0] as usize;
+                let e = pair[1] as usize;
+                let bytes = &dict_data[s..e];
+                if bytes.len() > 12 {
+                    any_long = true;
+                }
+                dict_views.push(make_view(bytes, 0, pair[0]));
+            }
+
+            let dict_buffer = if any_long {
+                if dict_data.len() > i32::MAX as usize {
+                    return Err(general_err!(
+                        "Invalid FRSE page: dictionary buffer exceeds i32::MAX"
+                    ));
+                }
+                Some(Buffer::from_slice_ref(dict_data))
+            } else {
+                None
+            };
+
+            FrseByteViewState::WholeDictionary {
+                block,
+                dict_views,
+                dict_buffer,
+            }
+        } else {
+            FrseByteViewState::Framed {
+                block,
+                validate_utf8,
+                data_scratch: Vec::new(),
+                offsets_scratch: Vec::new(),
+                codec_scratch: frse::CodecScratch::new(),
+            }
+        };
+
         Ok(Self {
-            block,
+            state,
             offset: 0,
-            validate_utf8,
-            offsets_scratch: Vec::new(),
-            codec_scratch: frse::CodecScratch::new(),
+            row_count,
         })
     }
 
     fn read(&mut self, output: &mut ViewBuffer, len: usize) -> Result<usize> {
-        let remaining = (self.block.row_count() as usize).saturating_sub(self.offset);
+        let remaining = self.row_count.saturating_sub(self.offset);
         let to_read = len.min(remaining);
         if to_read == 0 {
             return Ok(0);
@@ -831,44 +893,124 @@ impl ByteViewArrayDecoderFrse {
         let end = u32::try_from(self.offset + to_read)
             .map_err(|_| general_err!("Invalid FRSE page: row offset overflow"))?;
 
-        let mut data = Vec::new();
-        self.block
-            .decode()
-            .with_scratch(&mut self.codec_scratch)
-            .range(start..end, &mut data, &mut self.offsets_scratch)
-            .map_err(|e| general_err!("FRSE decode error: {e}"))?;
+        match &mut self.state {
+            FrseByteViewState::WholeDictionary {
+                block,
+                dict_views,
+                dict_buffer,
+            } => {
+                let export = block
+                    .as_whole_dictionary()
+                    .ok_or_else(|| general_err!("FRSE block lost WholeDictionary state"))?;
 
-        if self.validate_utf8 {
-            for pair in self.offsets_scratch.windows(2) {
-                let s = pair[0] as usize;
-                let e = pair[1] as usize;
-                check_utf8_value_start(&data[s..e])?;
+                let buffer_id = match dict_buffer {
+                    Some(dict_buf) => {
+                        if output.buffers.last().is_some_and(|b| b.ptr_eq(dict_buf)) {
+                            output.buffers.len() as u32 - 1
+                        } else {
+                            output.append_block(dict_buf.clone())
+                        }
+                    }
+                    None => 0,
+                };
+
+                output.views.reserve(to_read);
+                let mut id_chunk = [0u32; 1024];
+                let mut row_offset = start;
+                while row_offset < end {
+                    // Align to 64-row mini-block boundaries after the first chunk.
+                    let next_boundary = if (row_offset & 63) != 0 {
+                        (row_offset & !63).saturating_add(64)
+                    } else {
+                        row_offset.saturating_add(1024)
+                    };
+                    let chunk_end = next_boundary.min(end);
+                    let chunk_len = (chunk_end - row_offset) as usize;
+                    export
+                        .unpack_ids_range(row_offset..chunk_end, &mut id_chunk[..chunk_len])
+                        .map_err(|e| general_err!("FRSE decode error: {e}"))?;
+
+                    if buffer_id == 0 {
+                        for &dict_id in &id_chunk[..chunk_len] {
+                            let view = *dict_views.get(dict_id as usize).ok_or_else(|| {
+                                general_err!("Invalid FRSE dictionary id: {dict_id}")
+                            })?;
+                            output.views.push(view);
+                        }
+                    } else {
+                        // Template views use buffer_index = 0 (bits 64..96), so OR patches
+                        // buffer_index in place for non-inlined views (len > 12).
+                        let buffer_id_bits = u128::from(buffer_id) << 64;
+                        for &dict_id in &id_chunk[..chunk_len] {
+                            let view = *dict_views.get(dict_id as usize).ok_or_else(|| {
+                                general_err!("Invalid FRSE dictionary id: {dict_id}")
+                            })?;
+                            let patched = if (view as u32) <= 12 {
+                                view
+                            } else {
+                                view | buffer_id_bits
+                            };
+                            output.views.push(patched);
+                        }
+                    }
+                    row_offset = chunk_end;
+                }
             }
-            check_valid_utf8(&data)?;
+            FrseByteViewState::Framed {
+                block,
+                validate_utf8,
+                data_scratch,
+                offsets_scratch,
+                codec_scratch,
+            } => {
+                data_scratch.clear();
+                let estimated_bytes = (block.total_raw_bytes() as usize
+                    / (block.row_count() as usize).max(1))
+                .saturating_mul(to_read)
+                .saturating_add(64);
+                data_scratch.reserve(estimated_bytes);
+
+                block
+                    .decode()
+                    .with_scratch(codec_scratch)
+                    .range(start..end, data_scratch, offsets_scratch)
+                    .map_err(|e| general_err!("FRSE decode error: {e}"))?;
+
+                if *validate_utf8 {
+                    for pair in offsets_scratch.windows(2) {
+                        let s = pair[0] as usize;
+                        let e = pair[1] as usize;
+                        check_utf8_value_start(&data_scratch[s..e])?;
+                    }
+                    check_valid_utf8(data_scratch)?;
+                }
+
+                let buffer_id = output.buffers.len() as u32;
+                let mut needs_buffer = false;
+                output.views.reserve(to_read);
+                for pair in offsets_scratch.windows(2) {
+                    let s = pair[0] as usize;
+                    let e = pair[1] as usize;
+                    let bytes = &data_scratch[s..e];
+                    if bytes.len() > 12 {
+                        needs_buffer = true;
+                    }
+                    output.views.push(make_view(bytes, buffer_id, pair[0]));
+                }
+                if needs_buffer {
+                    let data = std::mem::take(data_scratch);
+                    let actual_block_id = output.append_block(Buffer::from_vec(data));
+                    assert_eq!(actual_block_id, buffer_id);
+                }
+            }
         }
 
-        let buffer_id = output.buffers.len() as u32;
-        let mut needs_buffer = false;
-        output.views.reserve(to_read);
-        for pair in self.offsets_scratch.windows(2) {
-            let s = pair[0] as usize;
-            let e = pair[1] as usize;
-            let bytes = &data[s..e];
-            if bytes.len() > 12 {
-                needs_buffer = true;
-            }
-            output.views.push(make_view(bytes, buffer_id, pair[0]));
-        }
-        if needs_buffer {
-            let actual_block_id = output.append_block(Buffer::from_vec(data));
-            assert_eq!(actual_block_id, buffer_id);
-        }
         self.offset += to_read;
         Ok(to_read)
     }
 
     fn skip(&mut self, to_skip: usize) -> Result<usize> {
-        let remaining = (self.block.row_count() as usize).saturating_sub(self.offset);
+        let remaining = self.row_count.saturating_sub(self.offset);
         let skipped = to_skip.min(remaining);
         self.offset += skipped;
         Ok(skipped)
@@ -986,5 +1128,251 @@ mod tests {
         assert!(matches!(error, ParquetError::EOF(_)), "{error}");
         assert_eq!(decoder.offset, 0);
         assert_eq!(decoder.max_remaining_values, 2);
+    }
+
+    fn encode_frse_page(rows: &[&[u8]]) -> (Bytes, frse::FrseBlock) {
+        let block = frse::FrseCodec::default().encode(rows).unwrap();
+        let bytes = Bytes::from(block.to_bytes());
+        (bytes, block)
+    }
+
+    #[test]
+    fn test_byte_view_array_frse_whole_dictionary_utf8_and_binary() {
+        let dict_entries: [&[u8]; 6] = [
+            b"",
+            b"short",
+            b"twelve_bytes",
+            b"thirteen_byte",
+            b"a much longer repeated string value for dictionary view testing",
+            "unicode_🚀_value_exceeding_twelve_bytes".as_bytes(),
+        ];
+        let rows: Vec<&[u8]> = (0..250)
+            .map(|i| dict_entries[i % dict_entries.len()])
+            .collect();
+        let (page, block) = encode_frse_page(&rows);
+        assert!(
+            block.as_whole_dictionary().is_some(),
+            "expected WholeDictionary FRSE block"
+        );
+
+        // Decode into StringViewArray across multiple small batches and skips, including
+        // reading into a ViewBuffer that already contains a buffer (buffer_id > 0).
+        let mut decoder =
+            ByteViewArrayDecoderFrse::new(page.clone(), rows.len(), Some(rows.len()), true)
+                .unwrap();
+        let mut output = ViewBuffer::with_capacity(0);
+        output.append_block(Buffer::from_slice_ref(b"preexisting_buffer_data"));
+
+        let mut expected_rows: Vec<&str> = Vec::new();
+        assert_eq!(decoder.read(&mut output, 13).unwrap(), 13);
+        expected_rows.extend(rows[0..13].iter().map(|b| std::str::from_utf8(b).unwrap()));
+        assert_eq!(output.buffers.len(), 2);
+
+        assert_eq!(decoder.skip(19).unwrap(), 19);
+        assert_eq!(decoder.read(&mut output, 71).unwrap(), 71);
+        expected_rows.extend(
+            rows[32..103]
+                .iter()
+                .map(|b| std::str::from_utf8(b).unwrap()),
+        );
+        // Repeated read into the same ViewBuffer reuses the attached dictionary buffer.
+        assert_eq!(output.buffers.len(), 2);
+
+        assert_eq!(decoder.skip(64).unwrap(), 64);
+        assert_eq!(decoder.read(&mut output, 200).unwrap(), 83);
+        expected_rows.extend(
+            rows[167..250]
+                .iter()
+                .map(|b| std::str::from_utf8(b).unwrap()),
+        );
+        assert_eq!(decoder.read(&mut output, 10).unwrap(), 0);
+        assert_eq!(decoder.skip(10).unwrap(), 0);
+
+        let array = output.into_array(None, &ArrowType::Utf8View);
+        let strings = array.as_any().downcast_ref::<StringViewArray>().unwrap();
+        let actual: Vec<&str> = strings.iter().map(|v| v.unwrap()).collect();
+        assert_eq!(actual, expected_rows);
+
+        // Decode into BinaryViewArray across separate per-batch ViewBuffers (buffer_id == 0).
+        let mut bin_decoder =
+            ByteViewArrayDecoderFrse::new(page, rows.len(), Some(rows.len()), false).unwrap();
+        let mut pos = 0usize;
+        for step in [7usize, 64, 5, 100, 100] {
+            let mut batch = ViewBuffer::with_capacity(0);
+            let n = bin_decoder.read(&mut batch, step).unwrap();
+            let array = batch.into_array(None, &ArrowType::BinaryView);
+            let bins = array
+                .as_any()
+                .downcast_ref::<arrow_array::BinaryViewArray>()
+                .unwrap();
+            let actual: Vec<&[u8]> = bins.iter().map(|v| v.unwrap()).collect();
+            assert_eq!(actual, &rows[pos..pos + n]);
+            pos += n;
+            let skipped = bin_decoder.skip(3).unwrap();
+            pos += skipped;
+        }
+        assert_eq!(pos, rows.len());
+    }
+
+    #[test]
+    fn test_byte_view_array_frse_whole_dictionary_short_only_no_buffer() {
+        let dict_entries: [&[u8]; 4] = [b"", b"a", b"hello", b"123456789012"];
+        let rows: Vec<&[u8]> = (0..160)
+            .map(|i| dict_entries[i % dict_entries.len()])
+            .collect();
+        let (page, block) = encode_frse_page(&rows);
+        assert!(block.as_whole_dictionary().is_some());
+
+        let mut decoder =
+            ByteViewArrayDecoderFrse::new(page, rows.len(), Some(rows.len()), true).unwrap();
+        let mut output = ViewBuffer::with_capacity(0);
+        assert_eq!(decoder.read(&mut output, 50).unwrap(), 50);
+        assert_eq!(decoder.skip(30).unwrap(), 30);
+        assert_eq!(decoder.read(&mut output, 100).unwrap(), 80);
+        assert!(output.buffers.is_empty());
+
+        let array = output.into_array(None, &ArrowType::Utf8View);
+        let strings = array.as_any().downcast_ref::<StringViewArray>().unwrap();
+        let actual: Vec<&[u8]> = strings.iter().map(|v| v.unwrap().as_bytes()).collect();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&rows[..50]);
+        expected.extend_from_slice(&rows[80..]);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_byte_view_array_frse_whole_dictionary_invalid_utf8() {
+        let dict_entries: [&[u8]; 3] = [
+            b"valid_short",
+            b"valid_long_string_over_twelve_bytes",
+            b"invalid_utf8_\xff\xfe_long_value",
+        ];
+        let rows: Vec<&[u8]> = (0..150)
+            .map(|i| dict_entries[i % dict_entries.len()])
+            .collect();
+        let (page, block) = encode_frse_page(&rows);
+        assert!(block.as_whole_dictionary().is_some());
+
+        let err = ByteViewArrayDecoderFrse::new(page.clone(), rows.len(), Some(rows.len()), true);
+        assert!(
+            err.is_err(),
+            "expected invalid UTF-8 error for WholeDictionary"
+        );
+
+        // Same page succeeds when UTF-8 validation is disabled (BinaryView).
+        let mut decoder =
+            ByteViewArrayDecoderFrse::new(page, rows.len(), Some(rows.len()), false).unwrap();
+        let mut output = ViewBuffer::with_capacity(0);
+        assert_eq!(decoder.read(&mut output, rows.len()).unwrap(), rows.len());
+        let array = output.into_array(None, &ArrowType::BinaryView);
+        let bins = array
+            .as_any()
+            .downcast_ref::<arrow_array::BinaryViewArray>()
+            .unwrap();
+        let actual: Vec<&[u8]> = bins.iter().map(|v| v.unwrap()).collect();
+        assert_eq!(actual, rows);
+    }
+
+    #[test]
+    fn test_byte_view_array_frse_framed_short_only_and_mixed() {
+        // Short-only (<= 12B) unique rows -> Framed mode, no Buffer attached.
+        let short_owned: Vec<String> = (0..200).map(|i| format!("k{i:04}")).collect();
+        let short_rows: Vec<&[u8]> = short_owned.iter().map(|s| s.as_bytes()).collect();
+        let (short_page, short_block) = encode_frse_page(&short_rows);
+        assert!(
+            short_block.as_whole_dictionary().is_none(),
+            "expected non-WholeDictionary FRSE block for unique short strings"
+        );
+
+        let mut decoder = ByteViewArrayDecoderFrse::new(
+            short_page,
+            short_rows.len(),
+            Some(short_rows.len()),
+            true,
+        )
+        .unwrap();
+        let mut output = ViewBuffer::with_capacity(0);
+        assert_eq!(decoder.read(&mut output, 40).unwrap(), 40);
+        assert_eq!(decoder.skip(25).unwrap(), 25);
+        assert_eq!(decoder.read(&mut output, 60).unwrap(), 60);
+        assert_eq!(decoder.skip(15).unwrap(), 15);
+        assert_eq!(decoder.read(&mut output, 100).unwrap(), 60);
+        assert!(output.buffers.is_empty());
+
+        let array = output.into_array(None, &ArrowType::Utf8View);
+        let strings = array.as_any().downcast_ref::<StringViewArray>().unwrap();
+        let actual: Vec<&str> = strings.iter().map(|v| v.unwrap()).collect();
+        let mut expected: Vec<&str> = Vec::new();
+        expected.extend(short_owned[0..40].iter().map(String::as_str));
+        expected.extend(short_owned[65..125].iter().map(String::as_str));
+        expected.extend(short_owned[140..200].iter().map(String::as_str));
+        assert_eq!(actual, expected);
+
+        // Mixed-length unique rows: first 40 short (<= 12B), next 160 alternating short/long.
+        let mixed_owned: Vec<String> = (0..200)
+            .map(|i| {
+                if i < 40 || i % 2 == 0 {
+                    format!("s{i:04}")
+                } else {
+                    format!("long_unique_framed_payload_row_{i:04}_end")
+                }
+            })
+            .collect();
+        let mixed_rows: Vec<&[u8]> = mixed_owned.iter().map(|s| s.as_bytes()).collect();
+        let (mixed_page, mixed_block) = encode_frse_page(&mixed_rows);
+        assert!(
+            mixed_block.as_whole_dictionary().is_none(),
+            "expected non-WholeDictionary FRSE block for unique mixed strings"
+        );
+
+        let mut decoder = ByteViewArrayDecoderFrse::new(
+            mixed_page,
+            mixed_rows.len(),
+            Some(mixed_rows.len()),
+            true,
+        )
+        .unwrap();
+
+        // Batch 1: short-only slice -> no buffer appended, scratch reused.
+        let mut batch1 = ViewBuffer::with_capacity(0);
+        assert_eq!(decoder.read(&mut batch1, 30).unwrap(), 30);
+        assert!(batch1.buffers.is_empty());
+        let arr1 = batch1.into_array(None, &ArrowType::Utf8View);
+        let s1: Vec<&str> = arr1
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap()
+            .iter()
+            .map(|v| v.unwrap())
+            .collect();
+        assert_eq!(
+            s1,
+            mixed_owned[0..30]
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+
+        // Skip across short/long boundary and read mixed batches.
+        assert_eq!(decoder.skip(15).unwrap(), 15);
+        let mut batch2 = ViewBuffer::with_capacity(0);
+        assert_eq!(decoder.read(&mut batch2, 55).unwrap(), 55);
+        assert_eq!(batch2.buffers.len(), 1);
+        assert_eq!(decoder.skip(20).unwrap(), 20);
+        assert_eq!(decoder.read(&mut batch2, 200).unwrap(), 80);
+        assert_eq!(batch2.buffers.len(), 2);
+
+        let arr2 = batch2.into_array(None, &ArrowType::Utf8View);
+        let s2: Vec<&str> = arr2
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap()
+            .iter()
+            .map(|v| v.unwrap())
+            .collect();
+        let mut expected2: Vec<&str> = Vec::new();
+        expected2.extend(mixed_owned[45..100].iter().map(String::as_str));
+        expected2.extend(mixed_owned[120..200].iter().map(String::as_str));
+        assert_eq!(s2, expected2);
     }
 }

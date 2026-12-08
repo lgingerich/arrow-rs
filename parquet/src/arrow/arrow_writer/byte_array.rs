@@ -135,8 +135,7 @@ enum FallbackEncoderImpl {
     Frse {
         values: Vec<u8>,
         offsets: Vec<i64>,
-        codec: frse::FrseCodec,
-        scratch: Box<frse::CodecScratch>,
+        encoder: Box<frse::ColumnEncoder>,
     },
 }
 
@@ -167,8 +166,7 @@ impl FallbackEncoder {
             Encoding::FRSE => FallbackEncoderImpl::Frse {
                 values: vec![],
                 offsets: vec![0],
-                codec: frse::FrseCodec::default(),
-                scratch: Box::new(frse::CodecScratch::new()),
+                encoder: Box::new(frse::ColumnEncoder::new()),
             },
             _ => {
                 return Err(general_err!(
@@ -313,13 +311,11 @@ impl FallbackEncoder {
             FallbackEncoderImpl::Frse {
                 values,
                 offsets,
-                codec,
-                scratch,
+                encoder,
             } => {
                 let input = frse::EncodeInput::offsets(values, offsets);
-                let options = frse::EncodeOptions::new().with_scratch(scratch);
-                let block = codec
-                    .encode_with(input, options)
+                let block = encoder
+                    .encode_with(input, None)
                     .map_err(|e| general_err!("FRSE encode error: {e}"))?;
                 let out = block.to_bytes();
                 values.clear();

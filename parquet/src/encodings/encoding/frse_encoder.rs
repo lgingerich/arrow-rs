@@ -5,7 +5,7 @@
 //! FRSE (Framed Residual String Encoding) encoder for `BYTE_ARRAY` columns.
 
 use bytes::Bytes;
-use frse::{CodecScratch, EncodeInput, EncodeOptions, FrseCodec};
+use frse::{ColumnEncoder, EncodeInput};
 
 use crate::basic::Encoding;
 use crate::data_type::{ByteArray, DataType};
@@ -19,8 +19,7 @@ use crate::errors::{ParquetError, Result};
 pub struct FrseEncoder {
     values: Vec<u8>,
     offsets: Vec<i64>,
-    codec: FrseCodec,
-    scratch: CodecScratch,
+    encoder: ColumnEncoder,
 }
 
 impl Default for FrseEncoder {
@@ -35,8 +34,7 @@ impl FrseEncoder {
         Self {
             values: Vec::new(),
             offsets: vec![0],
-            codec: FrseCodec::default(),
-            scratch: CodecScratch::new(),
+            encoder: ColumnEncoder::new(),
         }
     }
 }
@@ -63,10 +61,9 @@ impl<T: DataType<T = ByteArray>> Encoder<T> for FrseEncoder {
 
     fn flush_buffer(&mut self) -> Result<Bytes> {
         let input = EncodeInput::offsets(&self.values, &self.offsets);
-        let options = EncodeOptions::new().with_scratch(&mut self.scratch);
         let block = self
-            .codec
-            .encode_with(input, options)
+            .encoder
+            .encode_with(input, None)
             .map_err(|e| general_err!("FRSE encode error: {e}"))?;
         let bytes = Bytes::from(block.to_bytes());
         self.values.clear();

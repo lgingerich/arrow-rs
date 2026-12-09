@@ -303,17 +303,8 @@ impl RowFilter {
 
 /// Restrict fusion to one top-level, non-repeated leaf to limit compaction costs.
 fn can_fuse_projection(projection: &ProjectionMask, parquet_schema: &SchemaDescriptor) -> bool {
-    let mut leaf_indices =
-        (0..parquet_schema.num_columns()).filter(|idx| projection.leaf_included(*idx));
-    let Some(leaf_idx) = leaf_indices.next() else {
-        return false;
-    };
-    if leaf_indices.next().is_some() {
-        return false;
-    }
-
-    let column = parquet_schema.column(leaf_idx);
-    column.path().parts().len() == 1 && column.max_rep_level() == 0
+    crate::arrow::arrow_reader::encoded_filter::single_leaf_column(projection, parquet_schema)
+        .is_some()
 }
 
 /// Evaluate same-projection predicates in order on one decoded batch.

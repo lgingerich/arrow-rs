@@ -242,6 +242,8 @@ impl RowGroupReaderBuilder {
                     filter,
                     &projection,
                     &metadata,
+                    fields.as_deref(),
+                    None,
                     max_predicate_cache_size,
                 ),
             ),
@@ -863,6 +865,8 @@ impl RowGroupReaderBuilder {
             filter,
             &self.projection,
             &self.metadata,
+            self.fields.as_deref(),
+            Some(row_group_idx),
             self.max_predicate_cache_size,
         );
         match cache_projection {
@@ -877,6 +881,8 @@ impl RowGroupReaderBuilder {
         filter: &RowFilter,
         projection: &ProjectionMask,
         metadata: &ParquetMetaData,
+        fields: Option<&ParquetField>,
+        row_group_idx: Option<usize>,
         max_predicate_cache_size: usize,
     ) -> Option<ProjectionMask> {
         // Do not compute the projection mask if the predicate cache is disabled
@@ -886,15 +892,29 @@ impl RowGroupReaderBuilder {
         let schema_descr = metadata.file_metadata().schema_descr();
         let mut cache_projection: Option<ProjectionMask> = None;
         for predicate in &filter.predicates {
-            // Encoded pushdown predicates on all-dictionary columns do not populate the Arrow predicate cache.
-            if predicate.pushdown_expr().is_some()
+            // Encoded pushdown predicates that bind and execute on dictionary pages
+            // do not populate the Arrow predicate cache.
+            if let Some(expr) = predicate.pushdown_expr()
                 && let Some(leaf_idx) = single_leaf_column(predicate.projection(), schema_descr)
-                && metadata
-                    .row_groups()
-                    .iter()
-                    .all(|rg| is_all_dictionary_encoded(rg.column(leaf_idx)))
             {
-                continue;
+                let all_dict = match row_group_idx {
+                    Some(rg) => is_all_dictionary_encoded(metadata.row_group(rg).column(leaf_idx)),
+                    None => metadata
+                        .row_groups()
+                        .iter()
+                        .all(|rg| is_all_dictionary_encoded(rg.column(leaf_idx))),
+                };
+                if all_dict
+                    && let Some(arrow_type) = resolve_leaf_arrow_type(
+                        fields,
+                        schema_descr.column(leaf_idx).as_ref(),
+                        leaf_idx,
+                    )
+                    && bind_pushdown_expr(expr, schema_descr.column(leaf_idx).as_ref(), &arrow_type)
+                        .is_some()
+                {
+                    continue;
+                }
             }
             match &mut cache_projection {
                 Some(mask) => mask.union(predicate.projection()),

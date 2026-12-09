@@ -62,7 +62,9 @@ pub(crate) fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool 
     if let Some(stats) = col_meta.page_encoding_stats() {
         let mut saw_data_page = false;
         for stat in stats {
-            if matches!(stat.page_type, PageType::DATA_PAGE | PageType::DATA_PAGE_V2) {
+            if stat.count > 0
+                && matches!(stat.page_type, PageType::DATA_PAGE | PageType::DATA_PAGE_V2)
+            {
                 saw_data_page = true;
                 if !matches!(
                     stat.encoding,
@@ -338,8 +340,10 @@ enum DictMatch {
 
 impl DictMatch {
     fn from_matches(num_values: usize, matches: &[u32]) -> Self {
+        if num_values == 0 || matches.is_empty() {
+            return Self::None;
+        }
         match matches.len() {
-            0 => Self::None,
             n if n == num_values => Self::All,
             1 => Self::Single(matches[0]),
             _ => {

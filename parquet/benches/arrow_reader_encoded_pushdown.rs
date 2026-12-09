@@ -380,6 +380,54 @@ fn bench_encoded_pushdown(c: &mut Criterion) {
             )
         });
     });
+
+    // Fragmented 50% mask into a nullable dictionary column (exercises append_packed_range).
+    let nullable_mask = ProjectionMask::leaves(parquet_schema, [3]);
+    group.bench_function("decoded/fragmented_50pct_then_nullable_utf8", |b| {
+        b.iter(|| {
+            run_query(
+                &data,
+                out_proj.clone(),
+                RowFilter::new(vec![
+                    make_i64_eq_filter(half_mask.clone(), 1, false),
+                    make_str_eq_filter(nullable_mask.clone(), needle_str, false, false),
+                ]),
+            )
+        });
+    });
+    group.bench_function("encoded/fragmented_50pct_then_nullable_utf8", |b| {
+        b.iter(|| {
+            run_query(
+                &data,
+                out_proj.clone(),
+                RowFilter::new(vec![
+                    make_i64_eq_filter(half_mask.clone(), 1, true),
+                    make_str_eq_filter(nullable_mask.clone(), needle_str, false, true),
+                ]),
+            )
+        });
+    });
+
+    // Worst case: filtered column is also projected in output at 50% selectivity.
+    let both_proj = ProjectionMask::leaves(parquet_schema, [0, 5]);
+    group.bench_function("decoded/projected_filter_col_50pct", |b| {
+        b.iter(|| {
+            run_query(
+                &data,
+                both_proj.clone(),
+                RowFilter::new(vec![make_i64_eq_filter(half_mask.clone(), 1, false)]),
+            )
+        });
+    });
+    group.bench_function("encoded/projected_filter_col_50pct", |b| {
+        b.iter(|| {
+            run_query(
+                &data,
+                both_proj.clone(),
+                RowFilter::new(vec![make_i64_eq_filter(half_mask.clone(), 1, true)]),
+            )
+        });
+    });
     group.finish();
 }
 

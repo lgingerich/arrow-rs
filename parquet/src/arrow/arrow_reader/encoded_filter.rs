@@ -213,6 +213,52 @@ fn bind_scalar(
     if !compatible_type {
         return None;
     }
+    let supported = matches!(
+        (col_desc.physical_type(), scalar_type),
+        (PhysicalType::BOOLEAN, ArrowType::Boolean)
+            | (
+                PhysicalType::INT32,
+                ArrowType::Int8
+                    | ArrowType::Int16
+                    | ArrowType::Int32
+                    | ArrowType::UInt8
+                    | ArrowType::UInt16
+                    | ArrowType::UInt32
+                    | ArrowType::Date32
+                    | ArrowType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
+                    | ArrowType::Decimal32(_, _)
+            )
+            | (
+                PhysicalType::INT64,
+                ArrowType::Int64
+                    | ArrowType::UInt64
+                    | ArrowType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)
+                    | ArrowType::Timestamp(_, _)
+                    | ArrowType::Duration(_)
+                    | ArrowType::Decimal64(_, _)
+            )
+            | (PhysicalType::FLOAT, ArrowType::Float32)
+            | (PhysicalType::DOUBLE, ArrowType::Float64)
+            | (
+                PhysicalType::BYTE_ARRAY,
+                ArrowType::Utf8
+                    | ArrowType::LargeUtf8
+                    | ArrowType::Utf8View
+                    | ArrowType::Binary
+                    | ArrowType::LargeBinary
+                    | ArrowType::BinaryView
+            )
+    ) || matches!(
+        (col_desc.physical_type(), scalar_type),
+        (PhysicalType::FIXED_LEN_BYTE_ARRAY, ArrowType::Float16) if col_desc.type_length() == 2
+    ) || matches!(
+        (col_desc.physical_type(), scalar_type),
+        (PhysicalType::FIXED_LEN_BYTE_ARRAY, ArrowType::FixedSizeBinary(len))
+            if *len > 0 && col_desc.type_length() == *len
+    );
+    if !supported {
+        return None;
+    }
     if arr.is_null(0) {
         return Some(BoundScalar::Null);
     }
@@ -487,13 +533,17 @@ fn eval_dict_eq(
             eval_fixed_width_dict::<8>(raw, num_values, |c| *c == bytes)
         }
         BoundScalar::Float16(target) => {
-            eval_fixed_width_dict::<2>(raw, num_values, |c| f16::from_le_bytes(*c) == *target)
+            // Bitwise equality matches `arrow_ord::cmp::eq` (IEEE 754 totalOrder).
+            let bytes = target.to_le_bytes();
+            eval_fixed_width_dict::<2>(raw, num_values, |c| *c == bytes)
         }
         BoundScalar::Float(target) => {
-            eval_fixed_width_dict::<4>(raw, num_values, |c| f32::from_le_bytes(*c) == *target)
+            let bytes = target.to_le_bytes();
+            eval_fixed_width_dict::<4>(raw, num_values, |c| *c == bytes)
         }
         BoundScalar::Double(target) => {
-            eval_fixed_width_dict::<8>(raw, num_values, |c| f64::from_le_bytes(*c) == *target)
+            let bytes = target.to_le_bytes();
+            eval_fixed_width_dict::<8>(raw, num_values, |c| *c == bytes)
         }
         BoundScalar::ByteArray(target) => {
             let target = target.as_ref();
@@ -569,6 +619,7 @@ pub(crate) fn evaluate_encoded_predicate(
         .column(leaf_idx);
 
     let null_matches = expr.eval_null().is_true();
+    let multi_row_group = row_groups.row_groups().nth(1).is_some();
     let mut remaining_selection = prior_selection.cloned();
     let mut filters: Vec<BooleanArray> = Vec::new();
     let mut processed_rows: usize = 0;
@@ -589,8 +640,12 @@ pub(crate) fn evaluate_encoded_predicate(
 
             if let Some(meta) = page_reader.peek_next_page()? {
                 if meta.is_dict {
-                    // Only defer the dictionary when a prior selection might skip the entire chunk.
-                    if remaining_selection.is_some() && page_reader.supports_deferred_dictionary() {
+                    // Only defer the dictionary when scanning multiple row groups with a
+                    // prior selection that might skip an entire chunk.
+                    if multi_row_group
+                        && remaining_selection.is_some()
+                        && page_reader.supports_deferred_dictionary()
+                    {
                         page_reader.skip_next_page()?;
                         continue;
                     }
@@ -927,11 +982,22 @@ fn evaluate_dict_data_page(
                         eval_rle_into(rle, non_nulls, rle_scratch, dict_len, dict_match, out)
                     }
                     (true, Some(mask)) => {
-                        let valid = BooleanBuffer::new(mask, 0, selector.row_count);
                         if non_nulls == 0 {
                             out.append_n(selector.row_count, null_matches);
                             return Ok(());
                         }
+                        if non_nulls == selector.row_count {
+                            let rle = get_or_init_rle(rle_decoder, &value_data)?;
+                            return eval_rle_into(
+                                rle,
+                                non_nulls,
+                                rle_scratch,
+                                dict_len,
+                                dict_match,
+                                out,
+                            );
+                        }
+                        let valid = BooleanBuffer::new(mask, 0, selector.row_count);
                         let rle = get_or_init_rle(rle_decoder, &value_data)?;
                         non_null_out.truncate(0);
                         eval_rle_into(
@@ -942,7 +1008,7 @@ fn evaluate_dict_data_page(
                             dict_match,
                             non_null_out,
                         )?;
-                        let non_null_bits = non_null_out.finish_cloned();
+                        let non_null_slice = non_null_out.as_slice();
                         let mut prev_end = 0usize;
                         let mut value_idx = 0usize;
                         for (start, end) in valid.set_slices() {
@@ -950,7 +1016,7 @@ fn evaluate_dict_data_page(
                                 out.append_n(start - prev_end, null_matches);
                             }
                             let run_len = end - start;
-                            out.append_buffer(&non_null_bits.slice(value_idx, run_len));
+                            out.append_packed_range(value_idx..value_idx + run_len, non_null_slice);
                             value_idx += run_len;
                             prev_end = end;
                         }
@@ -976,6 +1042,9 @@ fn evaluate_dict_data_page(
         )?,
         Some(sel) if sel.as_mask().is_some() => {
             for selector in MaskRunIter::new(sel.as_mask().unwrap()) {
+                if out.len() == selected_rows {
+                    break;
+                }
                 eval_selector(
                     selector,
                     &mut def_decoder,
@@ -989,6 +1058,9 @@ fn evaluate_dict_data_page(
         }
         Some(sel) => {
             for &selector in sel.iter() {
+                if out.len() == selected_rows {
+                    break;
+                }
                 eval_selector(
                     selector,
                     &mut def_decoder,
@@ -1432,7 +1504,10 @@ mod tests {
                 c_f32
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, v)| (*v == Some(0.0_f32)).then_some(Some(i as i32)))
+                    .filter_map(|(i, v)| {
+                        v.is_some_and(|x| x.to_bits() == 0.0_f32.to_bits())
+                            .then_some(Some(i as i32))
+                    })
                     .collect(),
             ),
             (
@@ -1440,7 +1515,14 @@ mod tests {
                 PushdownExpr::eq(Scalar::new(
                     Arc::new(Float32Array::from(vec![f32::NAN])) as ArrayRef
                 )),
-                vec![],
+                c_f32
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| {
+                        v.is_some_and(|x| x.to_bits() == f32::NAN.to_bits())
+                            .then_some(Some(i as i32))
+                    })
+                    .collect(),
             ),
             (
                 4,
@@ -1450,7 +1532,10 @@ mod tests {
                 c_f64
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, v)| (*v == Some(-0.0_f64)).then_some(Some(i as i32)))
+                    .filter_map(|(i, v)| {
+                        v.is_some_and(|x| x.to_bits() == (-0.0_f64).to_bits())
+                            .then_some(Some(i as i32))
+                    })
                     .collect(),
             ),
             (
@@ -1472,7 +1557,10 @@ mod tests {
                 c_f16
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, v)| (*v == Some(f16::ZERO)).then_some(Some(i as i32)))
+                    .filter_map(|(i, v)| {
+                        v.is_some_and(|x| x.to_bits() == f16::ZERO.to_bits())
+                            .then_some(Some(i as i32))
+                    })
                     .collect(),
             ),
             (
@@ -1480,7 +1568,14 @@ mod tests {
                 PushdownExpr::eq(Scalar::new(
                     Arc::new(Float16Array::from(vec![f16::NAN])) as ArrayRef
                 )),
-                vec![],
+                c_f16
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| {
+                        v.is_some_and(|x| x.to_bits() == f16::NAN.to_bits())
+                            .then_some(Some(i as i32))
+                    })
+                    .collect(),
             ),
         ];
 
@@ -1842,5 +1937,203 @@ mod tests {
             .flat_map(|b| b.column(0).as_primitive::<Int32Type>().iter())
             .collect();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn dict_pushdown_logical_types_and_fragmented_nullable_mask() {
+        use arrow_array::{
+            Date32Array, Int8Array, StringViewArray, TimestampMicrosecondArray, UInt32Array,
+        };
+
+        let n = 200usize;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("i8", DataType::Int8, true),
+            Field::new("u32", DataType::UInt32, true),
+            Field::new("d32", DataType::Date32, true),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+            Field::new("sv", DataType::Utf8View, true),
+        ]));
+        let i8_vals: Vec<_> = (0..n)
+            .map(|i| [None, Some(-1i8), Some(127i8)][i % 3])
+            .collect();
+        let u32_vals: Vec<_> = (0..n)
+            .map(|i| [None, Some(0u32), Some(u32::MAX)][i % 3])
+            .collect();
+        let d32_vals: Vec<_> = (0..n)
+            .map(|i| [None, Some(100), Some(200)][i % 3])
+            .collect();
+        let ts_vals: Vec<_> = (0..n)
+            .map(|i| [None, Some(1_000_000i64), Some(2_000_000i64)][i % 3])
+            .collect();
+        let sv_vals: Vec<_> = (0..n)
+            .map(|i| [None, Some("hit"), Some("miss")][i % 3])
+            .collect();
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from((0..n as i32).collect::<Vec<_>>())),
+                Arc::new(Int8Array::from(i8_vals.clone())),
+                Arc::new(UInt32Array::from(u32_vals.clone())),
+                Arc::new(Date32Array::from(d32_vals.clone())),
+                Arc::new(TimestampMicrosecondArray::from(ts_vals.clone())),
+                Arc::new(StringViewArray::from(sv_vals.clone())),
+            ],
+        )
+        .unwrap();
+        let data = write_parquet(
+            &batch,
+            WriterProperties::builder()
+                .set_dictionary_enabled(true)
+                .build(),
+        );
+        let meta = ParquetRecordBatchReaderBuilder::try_new(data.clone())
+            .unwrap()
+            .metadata()
+            .clone();
+        let ps = meta.file_metadata().schema_descr();
+
+        // Fragmented alternating mask (exercises MaskRunIter + append_packed_range + trailing skip).
+        let prior =
+            RowSelection::from_boolean_buffer(BooleanBuffer::collect_bool(n, |i| i % 2 == 0));
+
+        let cases: Vec<(usize, PushdownExpr, Vec<Option<i32>>)> = vec![
+            (
+                1,
+                PushdownExpr::eq(Scalar::new(
+                    Arc::new(Int8Array::from(vec![-1i8])) as ArrayRef
+                )),
+                (0..n)
+                    .filter(|&i| i % 2 == 0 && i8_vals[i] == Some(-1))
+                    .map(|i| Some(i as i32))
+                    .collect(),
+            ),
+            (
+                2,
+                PushdownExpr::eq(Scalar::new(
+                    Arc::new(UInt32Array::from(vec![u32::MAX])) as ArrayRef
+                )),
+                (0..n)
+                    .filter(|&i| i % 2 == 0 && u32_vals[i] == Some(u32::MAX))
+                    .map(|i| Some(i as i32))
+                    .collect(),
+            ),
+            (
+                3,
+                PushdownExpr::eq(Scalar::new(
+                    Arc::new(Date32Array::from(vec![200])) as ArrayRef
+                )),
+                (0..n)
+                    .filter(|&i| i % 2 == 0 && d32_vals[i] == Some(200))
+                    .map(|i| Some(i as i32))
+                    .collect(),
+            ),
+            (
+                4,
+                PushdownExpr::eq(Scalar::new(Arc::new(TimestampMicrosecondArray::from(vec![
+                    2_000_000i64,
+                ])) as ArrayRef)),
+                (0..n)
+                    .filter(|&i| i % 2 == 0 && ts_vals[i] == Some(2_000_000))
+                    .map(|i| Some(i as i32))
+                    .collect(),
+            ),
+            (
+                5,
+                PushdownExpr::eq(Scalar::new(
+                    Arc::new(StringViewArray::from(vec!["hit"])) as ArrayRef
+                )),
+                (0..n)
+                    .filter(|&i| i % 2 == 0 && sv_vals[i] == Some("hit"))
+                    .map(|i| Some(i as i32))
+                    .collect(),
+            ),
+        ];
+
+        for (col, expr, expected) in cases {
+            assert_eq!(
+                read_ids(
+                    data.clone(),
+                    RowFilter::new(vec![panic_on_eval(ProjectionMask::leaves(ps, [col]), expr)]),
+                    Some(prior.clone()),
+                    None,
+                    RowSelectionPolicy::Mask,
+                    false,
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn dict_pushdown_mixed_row_groups_with_projected_filter_column() {
+        // RG 0 is dictionary-encoded (low cardinality), RG 1 overflows to PLAIN.
+        // The filtered column is also projected in the output to exercise RowGroupCache.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let mut s_vals = Vec::with_capacity(200);
+        for i in 0..100 {
+            s_vals.push(Some(if i % 4 == 0 {
+                "target".to_string()
+            } else {
+                "other".to_string()
+            }));
+        }
+        for i in 100..200 {
+            s_vals.push(Some(if i == 150 {
+                "target".to_string()
+            } else {
+                format!("unique_rg1_overflow_value_{i:04}")
+            }));
+        }
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from((0..200).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(s_vals.clone())),
+            ],
+        )
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(true)
+            .set_dictionary_page_size_limit(64)
+            .set_max_row_group_row_count(Some(100))
+            .build();
+        let data = write_parquet(&batch, props);
+        let meta = ParquetRecordBatchReaderBuilder::try_new(data.clone())
+            .unwrap()
+            .metadata()
+            .clone();
+        assert!(is_all_dictionary_encoded(meta.row_group(0).column(1)));
+        assert!(!is_all_dictionary_encoded(meta.row_group(1).column(1)));
+
+        let mask = ProjectionMask::leaves(meta.file_metadata().schema_descr(), [1]);
+        let expected: Vec<_> = s_vals
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| (v.as_deref() == Some("target")).then_some(Some(i as i32)))
+            .collect();
+
+        for use_push in [false, true] {
+            let pred = ArrowPredicateFn::new(mask.clone(), |batch| {
+                let col = batch.column(0).as_string::<i32>();
+                Ok(col.iter().map(|v| Some(v == Some("target"))).collect())
+            })
+            .with_pushdown_expr(eq_str("target"));
+            assert_eq!(
+                read_ids(
+                    data.clone(),
+                    RowFilter::new(vec![Box::new(pred)]),
+                    None,
+                    None,
+                    RowSelectionPolicy::Auto { threshold: 32 },
+                    use_push,
+                ),
+                expected
+            );
+        }
     }
 }

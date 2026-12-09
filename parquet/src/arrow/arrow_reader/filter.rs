@@ -12,10 +12,14 @@ use arrow_select::filter::{SlicesIterator, filter_record_batch, prep_null_mask_f
 use std::fmt::{Debug, Formatter};
 
 /// Comparison operators for [`PushdownExpr::Compare`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum CompareOp {
     /// Column equals the literal value (`NULL = value` and `column = NULL` yield `NULL`).
+    ///
+    /// Floating-point equality follows Arrow's IEEE 754 `totalOrder` semantics
+    /// (`to_bits` equality, matching `arrow_ord::cmp::eq`), where `-0.0 != +0.0`
+    /// and `NaN == NaN` for equal bit patterns.
     Eq,
 }
 
@@ -91,7 +95,8 @@ pub trait ArrowPredicate: Send + 'static {
     /// When `Some` and [`Self::projection`] selects a single top-level,
     /// non-repeated leaf column, the Parquet reader may evaluate this predicate
     /// directly on encoded column data (such as `RLE_DICTIONARY` pages) instead
-    /// of decoding into Arrow arrays. If an encoding, data type, or operator is
+    /// of decoding into Arrow arrays. When encoded pushdown runs, [`Self::evaluate`]
+    /// is **not** called for those pages. If an encoding, data type, or operator is
     /// not supported for encoded pushdown, the reader transparently falls back
     /// to [`Self::evaluate`].
     fn pushdown_expr(&self) -> Option<&PushdownExpr> {

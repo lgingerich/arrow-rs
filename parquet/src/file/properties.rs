@@ -2023,8 +2023,13 @@ fn resolve_dictionary_enabled(
     column: Option<&ColumnProperties>,
     default: &ColumnProperties,
 ) -> bool {
-    column_or_default(column, default, ColumnProperties::dictionary_enabled)
-        .unwrap_or(DEFAULT_DICTIONARY_ENABLED)
+    column_or_default(column, default, ColumnProperties::dictionary_enabled).unwrap_or_else(|| {
+        if resolve_encoding(column, default) == Some(Encoding::FRSE) {
+            false
+        } else {
+            DEFAULT_DICTIONARY_ENABLED
+        }
+    })
 }
 
 fn resolve_statistics_enabled(
@@ -2556,6 +2561,41 @@ mod tests {
                 ndv: DEFAULT_BLOOM_FILTER_NDV,
             })
         );
+    }
+
+    #[test]
+    fn test_frse_dictionary_enabled_default_and_override() {
+        let col_a = ColumnPath::from("a");
+        let col_b = ColumnPath::from("b");
+
+        // Global FRSE defaults dictionary_enabled to false when unset.
+        let props = WriterProperties::builder()
+            .set_encoding(Encoding::FRSE)
+            .build();
+        assert!(!props.dictionary_enabled(&col_a));
+        assert!(!props.resolve_column_properties(&col_a).dictionary_enabled);
+
+        // Explicit set_dictionary_enabled(true) overrides the FRSE default.
+        let props = WriterProperties::builder()
+            .set_encoding(Encoding::FRSE)
+            .set_dictionary_enabled(true)
+            .build();
+        assert!(props.dictionary_enabled(&col_a));
+        assert!(props.resolve_column_properties(&col_a).dictionary_enabled);
+
+        // Per-column FRSE only disables dictionary on that column.
+        let props = WriterProperties::builder()
+            .set_column_encoding(col_a.clone(), Encoding::FRSE)
+            .build();
+        assert!(!props.dictionary_enabled(&col_a));
+        assert!(props.dictionary_enabled(&col_b));
+
+        // Explicit per-column dictionary override on an FRSE column stays enabled.
+        let props = WriterProperties::builder()
+            .set_column_encoding(col_a.clone(), Encoding::FRSE)
+            .set_column_dictionary_enabled(col_a.clone(), true)
+            .build();
+        assert!(props.dictionary_enabled(&col_a));
     }
 
     #[test]

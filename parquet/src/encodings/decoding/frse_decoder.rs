@@ -75,7 +75,13 @@ impl<T: DataType<T = ByteArray>> Decoder<T> for FrseDecoder {
         let end = u32::try_from(self.offset + to_read)
             .map_err(|_| general_err!("Invalid FRSE page: row offset overflow"))?;
 
-        let mut data = Vec::new();
+        let row_count = (block.row_count() as usize).max(1);
+        let estimated_bytes = if to_read >= row_count {
+            block.total_raw_bytes() as usize
+        } else {
+            (block.total_raw_bytes() as usize / row_count).saturating_mul(to_read)
+        };
+        let mut data = Vec::with_capacity(estimated_bytes);
         block
             .decode()
             .with_scratch(&mut self.codec_scratch)

@@ -41,6 +41,8 @@ impl FrseEncoder {
 
 impl<T: DataType<T = ByteArray>> Encoder<T> for FrseEncoder {
     fn put(&mut self, values: &[ByteArray]) -> Result<()> {
+        let additional: usize = values.iter().map(ByteArray::len).sum();
+        self.values.reserve(additional);
         self.offsets.reserve(values.len());
         for value in values {
             self.values.extend_from_slice(value.data());
@@ -56,7 +58,13 @@ impl<T: DataType<T = ByteArray>> Encoder<T> for FrseEncoder {
     }
 
     fn estimated_data_encoded_size(&self) -> usize {
-        self.values.len() + self.offsets.len().saturating_sub(1)
+        let raw = self.values.len() + self.offsets.len().saturating_sub(1);
+        let ratio = self
+            .encoder
+            .last_compression_ratio()
+            .unwrap_or(1.0)
+            .clamp(0.15, 1.0);
+        ((raw as f64) * ratio).ceil() as usize
     }
 
     fn flush_buffer(&mut self) -> Result<Bytes> {
@@ -74,5 +82,43 @@ impl<T: DataType<T = ByteArray>> Encoder<T> for FrseEncoder {
 
     fn estimated_memory_size(&self) -> usize {
         self.values.capacity() + self.offsets.capacity() * std::mem::size_of::<i64>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data_type::ByteArrayType;
+
+    #[test]
+    fn test_frse_encoder_estimated_size_scales_after_first_page() {
+        let mut encoder = FrseEncoder::new();
+        let values: Vec<ByteArray> = (0..512)
+            .map(|i| {
+                ByteArray::from(
+                    format!("https://shop.example.com/category/electronics/products/item-{i:06}")
+                        .into_bytes(),
+                )
+            })
+            .collect();
+
+        <FrseEncoder as Encoder<ByteArrayType>>::put(&mut encoder, &values).unwrap();
+        let page1_est =
+            <FrseEncoder as Encoder<ByteArrayType>>::estimated_data_encoded_size(&encoder);
+        let raw_bytes: usize = values.iter().map(ByteArray::len).sum();
+        assert_eq!(page1_est, raw_bytes + values.len());
+        <FrseEncoder as Encoder<ByteArrayType>>::flush_buffer(&mut encoder).unwrap();
+
+        <FrseEncoder as Encoder<ByteArrayType>>::put(&mut encoder, &values).unwrap();
+        let page2_est =
+            <FrseEncoder as Encoder<ByteArrayType>>::estimated_data_encoded_size(&encoder);
+        assert!(
+            page2_est < page1_est / 2,
+            "expected page 2 estimate ({page2_est}) to scale with compression ratio vs page 1 ({page1_est})"
+        );
+        assert!(
+            page2_est >= ((page1_est as f64) * 0.15).floor() as usize,
+            "expected page 2 estimate ({page2_est}) to respect 0.15 floor"
+        );
     }
 }

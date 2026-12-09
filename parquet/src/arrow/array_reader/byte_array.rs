@@ -601,12 +601,22 @@ impl ByteArrayDecoderDelta {
 
 /// Decoder from [`Encoding::FRSE`] to [`OffsetBuffer`]
 pub struct ByteArrayDecoderFrse {
-    block: frse::FrseBlock,
+    state: FrseByteArrayState,
     offset: usize,
-    validate_utf8: bool,
-    data_scratch: Vec<u8>,
-    offsets_scratch: Vec<u32>,
-    codec_scratch: frse::CodecScratch,
+    row_count: usize,
+}
+
+enum FrseByteArrayState {
+    WholeDictionary {
+        block: frse::FrseBlock,
+    },
+    Framed {
+        block: frse::FrseBlock,
+        validate_utf8: bool,
+        data_scratch: Vec<u8>,
+        offsets_scratch: Vec<u32>,
+        codec_scratch: frse::CodecScratch,
+    },
 }
 
 impl ByteArrayDecoderFrse {
@@ -637,13 +647,33 @@ impl ByteArrayDecoderFrse {
                 num_levels
             ));
         }
+
+        let state = if let Some(export) = block.as_whole_dictionary() {
+            if validate_utf8 {
+                let dict_data = export.dictionary_data();
+                let dict_offsets = export.dictionary_offsets();
+                for pair in dict_offsets.windows(2) {
+                    let s = pair[0] as usize;
+                    let e = pair[1] as usize;
+                    check_utf8_value_start(&dict_data[s..e])?;
+                }
+                check_valid_utf8(dict_data)?;
+            }
+            FrseByteArrayState::WholeDictionary { block }
+        } else {
+            FrseByteArrayState::Framed {
+                block,
+                validate_utf8,
+                data_scratch: Vec::new(),
+                offsets_scratch: Vec::new(),
+                codec_scratch: frse::CodecScratch::new(),
+            }
+        };
+
         Ok(Self {
-            block,
+            state,
             offset: 0,
-            validate_utf8,
-            data_scratch: Vec::new(),
-            offsets_scratch: Vec::new(),
-            codec_scratch: frse::CodecScratch::new(),
+            row_count,
         })
     }
 
@@ -652,7 +682,7 @@ impl ByteArrayDecoderFrse {
         output: &mut OffsetBuffer<I>,
         len: usize,
     ) -> Result<usize> {
-        let remaining = (self.block.row_count() as usize).saturating_sub(self.offset);
+        let remaining = self.row_count.saturating_sub(self.offset);
         let to_read = len.min(remaining);
         if to_read == 0 {
             return Ok(0);
@@ -663,45 +693,128 @@ impl ByteArrayDecoderFrse {
         let end = u32::try_from(self.offset + to_read)
             .map_err(|_| general_err!("Invalid FRSE page: row offset overflow"))?;
 
-        self.block
-            .decode()
-            .with_scratch(&mut self.codec_scratch)
-            .range(
-                start..end,
-                &mut self.data_scratch,
-                &mut self.offsets_scratch,
-            )
-            .map_err(|e| general_err!("FRSE decode error: {e}"))?;
+        match &mut self.state {
+            FrseByteArrayState::WholeDictionary { block } => {
+                let export = block
+                    .as_whole_dictionary()
+                    .ok_or_else(|| general_err!("FRSE block lost WholeDictionary state"))?;
+                let dict_data = export.dictionary_data();
+                let dict_offsets = export.dictionary_offsets();
 
-        let initial_values_length = output.values.len();
-        let new_values_length = initial_values_length
-            .checked_add(self.data_scratch.len())
-            .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
-        I::from_usize(new_values_length)
-            .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
+                let row_count = self.row_count.max(1);
+                let estimated_bytes = if to_read >= row_count {
+                    block.total_raw_bytes() as usize
+                } else {
+                    (block.total_raw_bytes() as usize / row_count).saturating_mul(to_read)
+                };
+                output.values.reserve(estimated_bytes);
+                output.offsets.reserve(to_read);
 
-        if self.validate_utf8 {
-            for pair in self.offsets_scratch.windows(2) {
-                let s = pair[0] as usize;
-                let e = pair[1] as usize;
-                check_utf8_value_start(&self.data_scratch[s..e])?;
+                let mut id_chunk = [0u32; 1024];
+                let mut row_offset = start;
+                while row_offset < end {
+                    // Align to 64-row mini-block boundaries after the first chunk.
+                    let next_boundary = if (row_offset & 63) != 0 {
+                        (row_offset & !63).saturating_add(64)
+                    } else {
+                        row_offset.saturating_add(1024)
+                    };
+                    let chunk_end = next_boundary.min(end);
+                    let chunk_len = (chunk_end - row_offset) as usize;
+                    export
+                        .unpack_ids_range(row_offset..chunk_end, &mut id_chunk[..chunk_len])
+                        .map_err(|e| general_err!("FRSE decode error: {e}"))?;
+                    output.extend_from_dictionary(
+                        &id_chunk[..chunk_len],
+                        dict_offsets,
+                        dict_data,
+                    )?;
+                    row_offset = chunk_end;
+                }
             }
-            check_valid_utf8(&self.data_scratch)?;
+            FrseByteArrayState::Framed {
+                block,
+                validate_utf8,
+                data_scratch,
+                offsets_scratch,
+                codec_scratch,
+            } => {
+                let row_count = self.row_count.max(1);
+                let estimated_bytes = if to_read >= row_count {
+                    block.total_raw_bytes() as usize
+                } else {
+                    (block.total_raw_bytes() as usize / row_count).saturating_mul(to_read)
+                };
+
+                if output.values.is_empty() {
+                    output.values.reserve(estimated_bytes);
+                    block
+                        .decode()
+                        .with_scratch(codec_scratch)
+                        .range(start..end, &mut output.values, offsets_scratch)
+                        .map_err(|e| general_err!("FRSE decode error: {e}"))?;
+
+                    I::from_usize(output.values.len())
+                        .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
+
+                    if *validate_utf8 {
+                        for pair in offsets_scratch.windows(2) {
+                            let s = pair[0] as usize;
+                            let e = pair[1] as usize;
+                            check_utf8_value_start(&output.values[s..e])?;
+                        }
+                        check_valid_utf8(&output.values)?;
+                    }
+
+                    output.offsets.reserve(to_read);
+                    for &off in &offsets_scratch[1..=to_read] {
+                        let index_offset = I::from_usize(off as usize)
+                            .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
+                        output.offsets.push(index_offset);
+                    }
+                } else {
+                    data_scratch.clear();
+                    data_scratch.reserve(estimated_bytes);
+                    block
+                        .decode()
+                        .with_scratch(codec_scratch)
+                        .range(start..end, data_scratch, offsets_scratch)
+                        .map_err(|e| general_err!("FRSE decode error: {e}"))?;
+
+                    let initial_values_length = output.values.len();
+                    let new_values_length =
+                        initial_values_length
+                            .checked_add(data_scratch.len())
+                            .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
+                    I::from_usize(new_values_length)
+                        .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
+
+                    if *validate_utf8 {
+                        for pair in offsets_scratch.windows(2) {
+                            let s = pair[0] as usize;
+                            let e = pair[1] as usize;
+                            check_utf8_value_start(&data_scratch[s..e])?;
+                        }
+                        check_valid_utf8(data_scratch)?;
+                    }
+
+                    output.values.extend_from_slice(data_scratch);
+                    output.offsets.reserve(to_read);
+                    for &off in &offsets_scratch[1..=to_read] {
+                        let index_offset = I::from_usize(initial_values_length + off as usize)
+                            .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
+                        output.offsets.push(index_offset);
+                    }
+                }
+            }
         }
 
-        output.values.extend_from_slice(&self.data_scratch);
-        output.offsets.reserve(to_read);
-        for &off in &self.offsets_scratch[1..=to_read] {
-            let index_offset = I::from_usize(initial_values_length + off as usize)
-                .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
-            output.offsets.push(index_offset);
-        }
         self.offset += to_read;
         Ok(to_read)
     }
 
     fn skip(&mut self, to_skip: usize) -> Result<usize> {
-        let remaining = (self.block.row_count() as usize).saturating_sub(self.offset);
+        let remaining = self.row_count.saturating_sub(self.offset);
         let skipped = to_skip.min(remaining);
         self.offset += skipped;
         Ok(skipped)
@@ -1048,5 +1161,103 @@ mod tests {
         assert_eq!(output.offsets, vec![0, i32::MAX, i32::MAX]);
         assert_eq!(decoder.skip(1).unwrap(), 1);
         assert_eq!(decoder.read(&mut output, 1).unwrap(), 0);
+    }
+
+    fn encode_frse_page(rows: &[&[u8]]) -> (Bytes, frse::FrseBlock) {
+        let block = frse::FrseCodec::default().encode(rows).unwrap();
+        let bytes = Bytes::from(block.to_bytes());
+        (bytes, block)
+    }
+
+    #[test]
+    fn test_byte_array_frse_whole_dictionary_valid_and_invalid_utf8() {
+        let dict_entries: [&[u8]; 5] = [
+            b"",
+            b"short",
+            b"twelve_bytes",
+            b"a longer repeated dictionary value for byte array decoding",
+            "unicode_🚀_value".as_bytes(),
+        ];
+        let rows: Vec<&[u8]> = (0..260)
+            .map(|i| dict_entries[i % dict_entries.len()])
+            .collect();
+        let (page, block) = encode_frse_page(&rows);
+        assert!(block.as_whole_dictionary().is_some());
+
+        let mut decoder =
+            ByteArrayDecoderFrse::new(page, rows.len(), Some(rows.len()), true).unwrap();
+        let mut output = OffsetBuffer::<i32>::with_capacity(0);
+        let mut expected: Vec<&[u8]> = Vec::new();
+
+        assert_eq!(decoder.read(&mut output, 17).unwrap(), 17);
+        expected.extend_from_slice(&rows[0..17]);
+        assert_eq!(decoder.skip(23).unwrap(), 23);
+        assert_eq!(decoder.read(&mut output, 130).unwrap(), 130);
+        expected.extend_from_slice(&rows[40..170]);
+        assert_eq!(decoder.skip(10).unwrap(), 10);
+        assert_eq!(decoder.read(&mut output, 200).unwrap(), 80);
+        expected.extend_from_slice(&rows[180..260]);
+        assert_eq!(decoder.read(&mut output, 5).unwrap(), 0);
+
+        let array = output.into_array(None, ArrowType::Utf8);
+        let strings = array.as_any().downcast_ref::<StringArray>().unwrap();
+        let actual: Vec<&[u8]> = strings.iter().map(|v| v.unwrap().as_bytes()).collect();
+        assert_eq!(actual, expected);
+
+        // Invalid UTF-8 in WholeDictionary is rejected at page open when validate_utf8 = true.
+        let bad_dict: [&[u8]; 3] = [b"ok", b"also_ok", b"bad_\xff\xfe_utf8"];
+        let bad_rows: Vec<&[u8]> = (0..150).map(|i| bad_dict[i % bad_dict.len()]).collect();
+        let (bad_page, bad_block) = encode_frse_page(&bad_rows);
+        assert!(bad_block.as_whole_dictionary().is_some());
+
+        assert!(
+            ByteArrayDecoderFrse::new(bad_page.clone(), bad_rows.len(), Some(bad_rows.len()), true)
+                .is_err()
+        );
+
+        // Same page decodes cleanly as Binary when validate_utf8 = false.
+        let mut bin_decoder =
+            ByteArrayDecoderFrse::new(bad_page, bad_rows.len(), Some(bad_rows.len()), false)
+                .unwrap();
+        let mut bin_output = OffsetBuffer::<i32>::with_capacity(0);
+        assert_eq!(
+            bin_decoder.read(&mut bin_output, bad_rows.len()).unwrap(),
+            bad_rows.len()
+        );
+        let bin_array = bin_output.into_array(None, ArrowType::Binary);
+        let bins = bin_array
+            .as_any()
+            .downcast_ref::<arrow_array::BinaryArray>()
+            .unwrap();
+        let actual_bins: Vec<&[u8]> = bins.iter().map(|v| v.unwrap()).collect();
+        assert_eq!(actual_bins, bad_rows);
+    }
+
+    #[test]
+    fn test_byte_array_frse_framed_empty_and_non_empty_output() {
+        let owned: Vec<String> = (0..120)
+            .map(|i| format!("https://example.com/path/resource-{i:05}"))
+            .collect();
+        let rows: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
+        let (page, block) = encode_frse_page(&rows);
+        assert!(block.as_whole_dictionary().is_none());
+
+        let mut decoder =
+            ByteArrayDecoderFrse::new(page, rows.len(), Some(rows.len()), true).unwrap();
+        let mut output = OffsetBuffer::<i32>::with_capacity(0);
+
+        // First read hits the direct-to-output fast path (output.values.is_empty()).
+        assert_eq!(decoder.read(&mut output, 50).unwrap(), 50);
+        assert_eq!(decoder.skip(10).unwrap(), 10);
+        // Second read appends into non-empty output.values.
+        assert_eq!(decoder.read(&mut output, 100).unwrap(), 60);
+
+        let array = output.into_array(None, ArrowType::Utf8);
+        let strings = array.as_any().downcast_ref::<StringArray>().unwrap();
+        let actual: Vec<&str> = strings.iter().map(|v| v.unwrap()).collect();
+        let mut expected: Vec<&str> = Vec::new();
+        expected.extend(owned[0..50].iter().map(String::as_str));
+        expected.extend(owned[60..120].iter().map(String::as_str));
+        assert_eq!(actual, expected);
     }
 }

@@ -342,6 +342,7 @@ impl ByteViewArrayDecoderPlain {
         output: &mut ViewBuffer,
         len: usize,
     ) -> Result<usize> {
+        output.flush_staging();
         // avoid creating a new buffer if the last buffer is the same as the current buffer
         // This is especially useful when row-level filtering is applied, where we call lots of small `read` over the same buffer.
         let block_id = {
@@ -489,6 +490,8 @@ impl ByteViewArrayDecoderDictionary {
         if dict.is_empty() || len == 0 {
             return Ok(0);
         }
+
+        output.flush_staging();
 
         // Check if the last few buffer of `output`` are the same as the `dict` buffer
         // This is to avoid creating a new buffers if the same dictionary is used for multiple `read`
@@ -695,6 +698,7 @@ impl ByteViewArrayDecoderDelta {
     // <https://parquet.apache.org/docs/file-format/data-pages/encodings/#delta-strings-delta_byte_array--7>
 
     fn read(&mut self, output: &mut ViewBuffer, len: usize) -> Result<usize> {
+        output.flush_staging();
         let to_reserve = len.min(self.decoder.remaining());
         output.views.reserve(to_reserve);
 
@@ -903,6 +907,7 @@ impl ByteViewArrayDecoderFrse {
                     .as_whole_dictionary()
                     .ok_or_else(|| general_err!("FRSE block lost WholeDictionary state"))?;
 
+                output.flush_staging();
                 let buffer_id = match dict_buffer {
                     Some(dict_buf) => {
                         if output.buffers.last().is_some_and(|b| b.ptr_eq(dict_buf)) {
@@ -964,10 +969,14 @@ impl ByteViewArrayDecoderFrse {
                 codec_scratch,
             } => {
                 data_scratch.clear();
-                let estimated_bytes = (block.total_raw_bytes() as usize
-                    / (block.row_count() as usize).max(1))
-                .saturating_mul(to_read)
-                .saturating_add(64);
+                let row_count = (block.row_count() as usize).max(1);
+                let estimated_bytes = if to_read >= row_count {
+                    block.total_raw_bytes() as usize
+                } else {
+                    (block.total_raw_bytes() as usize / row_count)
+                        .saturating_mul(to_read)
+                        .saturating_add(64)
+                };
                 data_scratch.reserve(estimated_bytes);
 
                 block
@@ -985,22 +994,44 @@ impl ByteViewArrayDecoderFrse {
                     check_valid_utf8(data_scratch)?;
                 }
 
-                let buffer_id = output.buffers.len() as u32;
-                let mut needs_buffer = false;
                 output.views.reserve(to_read);
-                for pair in offsets_scratch.windows(2) {
-                    let s = pair[0] as usize;
-                    let e = pair[1] as usize;
-                    let bytes = &data_scratch[s..e];
-                    if bytes.len() > 12 {
-                        needs_buffer = true;
+
+                // Zero-copy transfer when a single read decodes a large contiguous buffer
+                // dominated by out-of-line (> 12B) values; otherwise coalesce only > 12B
+                // values into ViewBuffer's staging buffer to avoid sparse-read buffer explosion.
+                const DIRECT_TRANSFER_MIN_BYTES: usize = 64 * 1024;
+                let use_direct_transfer = if data_scratch.len() >= DIRECT_TRANSFER_MIN_BYTES
+                    && i32::try_from(data_scratch.len()).is_ok()
+                {
+                    let long_bytes: usize = offsets_scratch
+                        .windows(2)
+                        .map(|pair| (pair[1] - pair[0]) as usize)
+                        .filter(|&len| len > 12)
+                        .sum();
+                    long_bytes.saturating_mul(4) >= data_scratch.len().saturating_mul(3)
+                } else {
+                    false
+                };
+
+                if use_direct_transfer {
+                    output.flush_staging();
+                    let buffer_id = output.buffers.len() as u32;
+                    for pair in offsets_scratch.windows(2) {
+                        let s = pair[0] as usize;
+                        let e = pair[1] as usize;
+                        output
+                            .views
+                            .push(make_view(&data_scratch[s..e], buffer_id, pair[0]));
                     }
-                    output.views.push(make_view(bytes, buffer_id, pair[0]));
-                }
-                if needs_buffer {
                     let data = std::mem::take(data_scratch);
                     let actual_block_id = output.append_block(Buffer::from_vec(data));
                     assert_eq!(actual_block_id, buffer_id);
+                } else {
+                    for pair in offsets_scratch.windows(2) {
+                        let s = pair[0] as usize;
+                        let e = pair[1] as usize;
+                        output.append_value(&data_scratch[s..e])?;
+                    }
                 }
             }
         }
@@ -1357,22 +1388,51 @@ mod tests {
         assert_eq!(decoder.skip(15).unwrap(), 15);
         let mut batch2 = ViewBuffer::with_capacity(0);
         assert_eq!(decoder.read(&mut batch2, 55).unwrap(), 55);
-        assert_eq!(batch2.buffers.len(), 1);
         assert_eq!(decoder.skip(20).unwrap(), 20);
         assert_eq!(decoder.read(&mut batch2, 200).unwrap(), 80);
-        assert_eq!(batch2.buffers.len(), 2);
 
         let arr2 = batch2.into_array(None, &ArrowType::Utf8View);
-        let s2: Vec<&str> = arr2
-            .as_any()
-            .downcast_ref::<StringViewArray>()
-            .unwrap()
-            .iter()
-            .map(|v| v.unwrap())
-            .collect();
+        let sv2 = arr2.as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert_eq!(sv2.data_buffers().len(), 1);
+        let s2: Vec<&str> = sv2.iter().map(|v| v.unwrap()).collect();
         let mut expected2: Vec<&str> = Vec::new();
         expected2.extend(mixed_owned[45..100].iter().map(String::as_str));
         expected2.extend(mixed_owned[120..200].iter().map(String::as_str));
         assert_eq!(s2, expected2);
+    }
+
+    #[test]
+    fn test_byte_view_array_frse_framed_sparse_reads_coalesce_buffers() {
+        let rows_owned: Vec<String> = (0..1000)
+            .map(|i| format!("https://cdn.example.org/assets/v2/item-{i:06}-payload.json"))
+            .collect();
+        let rows: Vec<&[u8]> = rows_owned.iter().map(String::as_bytes).collect();
+        let (page, block) = encode_frse_page(&rows);
+        assert!(
+            block.as_whole_dictionary().is_none(),
+            "expected Framed FRSE block for unique URLs"
+        );
+
+        let mut decoder =
+            ByteViewArrayDecoderFrse::new(page, rows.len(), Some(rows.len()), true).unwrap();
+        let mut output = ViewBuffer::with_capacity(500);
+        let mut expected: Vec<&str> = Vec::with_capacity(500);
+
+        // 500 scattered 1-row reads (select 1, skip 1) of >12B strings.
+        for i in (0..1000).step_by(2) {
+            assert_eq!(decoder.read(&mut output, 1).unwrap(), 1);
+            expected.push(rows_owned[i].as_str());
+            assert_eq!(decoder.skip(1).unwrap(), 1);
+        }
+
+        let array = output.into_array(None, &ArrowType::Utf8View);
+        let strings = array.as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert!(
+            strings.data_buffers().len() <= 2,
+            "expected coalesced data_buffers (<= 2), got {}",
+            strings.data_buffers().len()
+        );
+        let actual: Vec<&str> = strings.iter().map(|v| v.unwrap()).collect();
+        assert_eq!(actual, expected);
     }
 }

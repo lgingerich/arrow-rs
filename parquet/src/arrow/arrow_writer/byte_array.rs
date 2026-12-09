@@ -236,6 +236,11 @@ impl FallbackEncoder {
                 offsets,
                 ..
             } => {
+                let additional: usize = indices
+                    .iter()
+                    .map(|&idx| values.value(idx).as_ref().len())
+                    .sum();
+                buf.reserve(additional);
                 offsets.reserve(indices.len());
                 for &idx in indices {
                     let value = values.value(idx);
@@ -269,8 +274,17 @@ impl FallbackEncoder {
                     + suffix_lengths.estimated_data_encoded_size()
             }
             FallbackEncoderImpl::Frse {
-                values, offsets, ..
-            } => values.len() + offsets.len().saturating_sub(1),
+                values,
+                offsets,
+                encoder,
+            } => {
+                let raw = values.len() + offsets.len().saturating_sub(1);
+                let ratio = encoder
+                    .last_compression_ratio()
+                    .unwrap_or(1.0)
+                    .clamp(0.15, 1.0);
+                ((raw as f64) * ratio).ceil() as usize
+            }
         }
     }
 
@@ -1408,6 +1422,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::types::ColumnPath;
     use arrow_array::{DictionaryArray, Int32Array, StringArray};
 
     fn string_values(n: usize) -> ArrayRef {
@@ -1449,5 +1464,40 @@ mod tests {
         let other = string_values(3);
         assert!(!encoder.use_dictionary_cache(&other, 2));
         assert!(encoder.use_dictionary_cache(&other, 3));
+    }
+
+    #[test]
+    fn frse_estimated_data_page_size_scales_with_compression_ratio() {
+        let props = WriterProperties::builder()
+            .set_encoding(Encoding::FRSE)
+            .build();
+        let col_props = props.resolve_column_properties(&ColumnPath::from("url"));
+        let mut fallback = FallbackEncoder::new(&props, &col_props).unwrap();
+
+        let urls = StringArray::from_iter_values((0..512).map(|i| {
+            format!(
+                "https://shop.example.com/category/electronics/products/item-{i:06}?ref=homepage"
+            )
+        }));
+        let indices: Vec<usize> = (0..urls.len()).collect();
+
+        // Page 1: before any block is flushed, ratio defaults to 1.0 (uncompressed estimate).
+        fallback.encode(&urls, &indices);
+        let page1_est = fallback.estimated_data_page_size();
+        let raw_bytes: usize = urls.iter().map(|v| v.unwrap().len()).sum();
+        assert_eq!(page1_est, raw_bytes + urls.len());
+        fallback.flush_data_page(None, None).unwrap();
+
+        // Page 2: scales by ColumnEncoder::last_compression_ratio() clamped to [0.15, 1.0].
+        fallback.encode(&urls, &indices);
+        let page2_est = fallback.estimated_data_page_size();
+        assert!(
+            page2_est < page1_est / 2,
+            "expected page 2 estimate ({page2_est}) to reflect FRSE compression vs page 1 ({page1_est})"
+        );
+        assert!(
+            page2_est >= ((page1_est as f64) * 0.15).floor() as usize,
+            "expected page 2 estimate ({page2_est}) to respect 0.15 floor"
+        );
     }
 }

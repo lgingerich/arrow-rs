@@ -3,11 +3,14 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use crate::arrow::record_reader::buffer::ValuesBuffer;
-use crate::errors::Result;
-use arrow_array::{ArrayRef, BinaryViewArray, StringViewArray};
+use crate::errors::{ParquetError, Result};
+use arrow_array::{ArrayRef, BinaryViewArray, StringViewArray, builder::make_view};
 use arrow_buffer::{Buffer, NullBuffer, ScalarBuffer};
 use arrow_schema::DataType as ArrowType;
 use std::sync::Arc;
+
+/// Maximum byte size of the staging buffer before freezing it into `buffers`.
+const STAGING_BLOCK_LIMIT: usize = 2 * 1024 * 1024;
 
 /// A buffer of view type byte arrays that can be converted into
 /// `GenericByteViewArray`
@@ -18,6 +21,7 @@ use std::sync::Arc;
 pub struct ViewBuffer {
     pub views: Vec<u128>,
     pub buffers: Vec<Buffer>,
+    staging: Vec<u8>,
 }
 
 impl ViewBuffer {
@@ -26,6 +30,7 @@ impl ViewBuffer {
         Self {
             views: Vec::with_capacity(capacity),
             buffers: Vec::new(),
+            staging: Vec::new(),
         }
     }
 
@@ -33,14 +38,46 @@ impl ViewBuffer {
         self.views.is_empty()
     }
 
+    pub fn flush_staging(&mut self) {
+        if !self.staging.is_empty() {
+            let block = Buffer::from_vec(std::mem::take(&mut self.staging));
+            self.buffers.push(block);
+        }
+    }
+
+    pub fn append_value(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() <= 12 {
+            self.views.push(make_view(bytes, 0, 0));
+            return Ok(());
+        }
+        if i32::try_from(bytes.len()).is_err() {
+            return Err(general_err!(
+                "Invalid byte view value: length {} exceeds i32::MAX",
+                bytes.len()
+            ));
+        }
+        if !self.staging.is_empty()
+            && self.staging.len().saturating_add(bytes.len()) > STAGING_BLOCK_LIMIT
+        {
+            self.flush_staging();
+        }
+        let offset = self.staging.len() as u32;
+        let buffer_id = self.buffers.len() as u32;
+        self.staging.extend_from_slice(bytes);
+        self.views.push(make_view(bytes, buffer_id, offset));
+        Ok(())
+    }
+
     pub fn append_block(&mut self, block: Buffer) -> u32 {
+        self.flush_staging();
         let block_id = self.buffers.len() as u32;
         self.buffers.push(block);
         block_id
     }
 
     /// Converts this into an [`ArrayRef`] with the provided `data_type` and `null_buffer`
-    pub fn into_array(self, null_buffer: Option<Buffer>, data_type: &ArrowType) -> ArrayRef {
+    pub fn into_array(mut self, null_buffer: Option<Buffer>, data_type: &ArrowType) -> ArrayRef {
+        self.flush_staging();
         let len = self.views.len();
         let views = ScalarBuffer::from(self.views);
         let nulls = null_buffer.and_then(|b| NullBuffer::from_unsliced_buffer(b, len));

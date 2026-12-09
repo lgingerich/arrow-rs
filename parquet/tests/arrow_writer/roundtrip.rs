@@ -2798,3 +2798,90 @@ fn test_frse_encoding_roundtrip() {
         assert_eq!(actual, batch);
     }
 }
+
+#[test]
+fn frse_default_dictionary_and_sparse_row_selection() {
+    use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+
+    let rows: Vec<String> = (0..1000)
+        .map(|i| format!("https://cdn.example.org/assets/v2/item-{i:06}-payload.json"))
+        .collect();
+    let utf8_view = StringViewArray::from_iter_values(rows.iter().map(String::as_str));
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "url",
+        ArrowDataType::Utf8View,
+        false,
+    )]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(utf8_view)]).unwrap();
+
+    // Without set_dictionary_enabled(false), Encoding::FRSE defaults dictionary_enabled to false.
+    let props = WriterProperties::builder()
+        .set_encoding(Encoding::FRSE)
+        .build();
+    let mut buffer = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    let metadata = writer.close().unwrap();
+    let col = metadata.row_group(0).column(0);
+    assert!(col.encodings().any(|e| e == Encoding::FRSE));
+    assert!(!col.encodings().any(|e| e == Encoding::RLE_DICTIONARY));
+
+    // Sparse RowSelection: 500 scattered 1-row reads.
+    let mut selectors = Vec::with_capacity(1000);
+    let mut expected = Vec::with_capacity(500);
+    for (i, row) in rows.iter().enumerate() {
+        if i % 2 == 0 {
+            selectors.push(RowSelector::select(1));
+            expected.push(row.as_str());
+        } else {
+            selectors.push(RowSelector::skip(1));
+        }
+    }
+    let selection = RowSelection::from(selectors);
+
+    let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buffer))
+        .unwrap()
+        .with_batch_size(1024)
+        .with_row_selection(selection)
+        .build()
+        .unwrap();
+    let batches: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
+    assert_eq!(batches.len(), 1);
+    let sv = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringViewArray>()
+        .unwrap();
+    assert!(
+        sv.data_buffers().len() <= 2,
+        "expected coalesced data_buffers (<= 2), got {}",
+        sv.data_buffers().len()
+    );
+    let actual: Vec<&str> = sv.iter().map(|v| v.unwrap()).collect();
+    assert_eq!(actual, expected);
+
+    // Explicit set_dictionary_enabled(true) still enables dictionary encoding on low-cardinality data.
+    let low_card = StringViewArray::from_iter_values((0..200).map(|i| match i % 4 {
+        0 => "alpha",
+        1 => "beta",
+        2 => "gamma",
+        _ => "delta",
+    }));
+    let low_batch = RecordBatch::try_new(batch.schema(), vec![Arc::new(low_card)]).unwrap();
+    let dict_props = WriterProperties::builder()
+        .set_encoding(Encoding::FRSE)
+        .set_dictionary_enabled(true)
+        .build();
+    let mut dict_buf = Vec::new();
+    let mut dict_writer =
+        ArrowWriter::try_new(&mut dict_buf, low_batch.schema(), Some(dict_props)).unwrap();
+    dict_writer.write(&low_batch).unwrap();
+    let dict_meta = dict_writer.close().unwrap();
+    assert!(
+        dict_meta
+            .row_group(0)
+            .column(0)
+            .encodings()
+            .any(|e| e == Encoding::RLE_DICTIONARY)
+    );
+}

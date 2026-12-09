@@ -744,6 +744,16 @@ fn evaluate_dict_data_page(
     null_matches: bool,
     page_selection: Option<RowSelection>,
 ) -> Result<BooleanArray> {
+    if !matches!(
+        page.encoding(),
+        Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
+    ) {
+        return Err(general_err!(
+            "Expected dictionary-encoded data page, got {}",
+            page.encoding()
+        ));
+    }
+
     let page_rows = page.num_values() as usize;
     let selected_rows = page_selection
         .as_ref()
@@ -751,6 +761,22 @@ fn evaluate_dict_data_page(
         .unwrap_or(page_rows);
     if selected_rows == 0 {
         return Ok(BooleanArray::new(BooleanBuffer::new_unset(0), None));
+    }
+
+    // All-null DataPageV2 may have an empty value payload; short-circuit in O(1).
+    if let Page::DataPageV2 {
+        num_values,
+        num_nulls,
+        ..
+    } = &page
+        && num_nulls == num_values
+    {
+        let buf = if null_matches {
+            BooleanBuffer::new_set(selected_rows)
+        } else {
+            BooleanBuffer::new_unset(selected_rows)
+        };
+        return Ok(BooleanArray::new(buf, None));
     }
 
     // O(1) short-circuits skipping both definition levels and RLE indices.
@@ -779,21 +805,8 @@ fn evaluate_dict_data_page(
         None => None,
     };
 
-    let mut rle_decoder = if !matches!(dict_match, DictMatch::All) {
-        let bit_width = *value_data
-            .first()
-            .ok_or_else(|| general_err!("dictionary index page is empty"))?;
-        if bit_width > MAX_RLE_DICTIONARY_BIT_WIDTH {
-            return Err(general_err!(
-                "Invalid or corrupted RLE bit width {bit_width}. Max allowed is {MAX_RLE_DICTIONARY_BIT_WIDTH}"
-            ));
-        }
-        let mut dec = RleDecoder::new(bit_width);
-        dec.set_data(value_data.slice(1..))?;
-        Some(dec)
-    } else {
-        None
-    };
+    let need_rle = !matches!(dict_match, DictMatch::All);
+    let mut rle_decoder: Option<RleDecoder> = None;
 
     let mut out = BooleanBufferBuilder::new(selected_rows);
     let selectors: Vec<RowSelector> = match page_selection {
@@ -819,23 +832,20 @@ fn evaluate_dict_data_page(
                 }
                 None => selector.row_count,
             };
-            if let Some(rle) = rle_decoder.as_mut()
-                && non_nulls > 0
-                && rle.skip(non_nulls)? != non_nulls
-            {
-                return Err(general_err!("Truncated dictionary indices while skipping"));
+            if need_rle && non_nulls > 0 {
+                let rle = get_or_init_rle(&mut rle_decoder, &value_data)?;
+                if rle.skip(non_nulls)? != non_nulls {
+                    return Err(general_err!("Truncated dictionary indices while skipping"));
+                }
             }
             continue;
         }
 
         match def_decoder.as_mut() {
-            None => eval_rle_into(
-                rle_decoder.as_mut().unwrap(),
-                selector.row_count,
-                dict_len,
-                dict_match,
-                &mut out,
-            )?,
+            None => {
+                let rle = get_or_init_rle(&mut rle_decoder, &value_data)?;
+                eval_rle_into(rle, selector.row_count, dict_len, dict_match, &mut out)?;
+            }
             Some(dec) => {
                 let mut def_buf = DefinitionLevelBuffer::new(col_desc, max_def_level == 1);
                 let (non_nulls, levels) = dec.read_def_levels(&mut def_buf, selector.row_count)?;
@@ -845,19 +855,21 @@ fn evaluate_dict_data_page(
                         selector.row_count
                     ));
                 }
-                match (rle_decoder.as_mut(), def_buf.consume_bitmask()) {
-                    (None, None) => out.append_n(selector.row_count, true),
-                    (None, Some(mask)) => {
+                match (need_rle, def_buf.consume_bitmask()) {
+                    (false, None) => out.append_n(selector.row_count, true),
+                    (false, Some(mask)) => {
                         out.append_buffer(&BooleanBuffer::new(mask, 0, selector.row_count));
                     }
-                    (Some(rle), None) => {
+                    (true, None) => {
+                        let rle = get_or_init_rle(&mut rle_decoder, &value_data)?;
                         eval_rle_into(rle, non_nulls, dict_len, dict_match, &mut out)?;
                     }
-                    (Some(rle), Some(mask)) => {
+                    (true, Some(mask)) => {
                         let valid = BooleanBuffer::new(mask, 0, selector.row_count);
                         if non_nulls == 0 {
                             out.append_n(selector.row_count, null_matches);
                         } else {
+                            let rle = get_or_init_rle(&mut rle_decoder, &value_data)?;
                             let mut non_null_out = BooleanBufferBuilder::new(non_nulls);
                             eval_rle_into(rle, non_nulls, dict_len, dict_match, &mut non_null_out)?;
                             let non_null_bits = non_null_out.finish();
@@ -878,6 +890,26 @@ fn evaluate_dict_data_page(
     }
 
     Ok(BooleanArray::new(out.finish(), None))
+}
+
+fn get_or_init_rle<'a>(
+    slot: &'a mut Option<RleDecoder>,
+    value_data: &Bytes,
+) -> Result<&'a mut RleDecoder> {
+    if slot.is_none() {
+        let bit_width = *value_data
+            .first()
+            .ok_or_else(|| general_err!("dictionary index page is empty"))?;
+        if bit_width > MAX_RLE_DICTIONARY_BIT_WIDTH {
+            return Err(general_err!(
+                "Invalid or corrupted RLE bit width {bit_width}. Max allowed is {MAX_RLE_DICTIONARY_BIT_WIDTH}"
+            ));
+        }
+        let mut dec = RleDecoder::new(bit_width);
+        dec.set_data(value_data.slice(1..))?;
+        *slot = Some(dec);
+    }
+    Ok(slot.as_mut().unwrap())
 }
 
 fn pack_matches(indices: &[u32], out: &mut BooleanBufferBuilder, mut f: impl FnMut(u32) -> bool) {
@@ -1512,5 +1544,118 @@ mod tests {
             expected_k2
         );
         assert!(calls.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn dict_pushdown_rejects_non_dict_data_page() {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2, 3]))]).unwrap();
+        let data = write_parquet(&batch, WriterProperties::builder().build());
+        let meta = ParquetRecordBatchReaderBuilder::try_new(data)
+            .unwrap()
+            .metadata()
+            .clone();
+        let col_desc = meta.file_metadata().schema_descr().column(0);
+        let plain_page = Page::DataPage {
+            buf: Bytes::from_static(&[1, 0, 0, 0]),
+            num_values: 1,
+            encoding: Encoding::PLAIN,
+            def_level_encoding: Encoding::RLE,
+            rep_level_encoding: Encoding::RLE,
+            statistics: None,
+        };
+        let err =
+            evaluate_dict_data_page(&col_desc, plain_page, &DictMatch::Single(0), 1, false, None)
+                .expect_err("expected non-dictionary data page error");
+        assert!(
+            err.to_string()
+                .contains("Expected dictionary-encoded data page")
+        );
+    }
+
+    #[test]
+    fn dict_pushdown_handles_all_null_v1_v2_pages_and_zero_len_flba() {
+        // Page 0 has values (so dictionary is non-empty), page 1 is all nulls.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let mut s_vals: Vec<Option<&str>> = Vec::with_capacity(400);
+        for i in 0..200 {
+            s_vals.push(Some(if i % 2 == 0 { "hit" } else { "miss" }));
+        }
+        s_vals.extend(std::iter::repeat_n(None, 200));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from((0..400).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(s_vals)),
+            ],
+        )
+        .unwrap();
+
+        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            let props = WriterProperties::builder()
+                .set_writer_version(version)
+                .set_dictionary_enabled(true)
+                .set_data_page_row_count_limit(200)
+                .build();
+            let data = write_parquet(&batch, props);
+            let meta = ParquetRecordBatchReaderBuilder::try_new(data.clone())
+                .unwrap()
+                .metadata()
+                .clone();
+            let mask = ProjectionMask::leaves(meta.file_metadata().schema_descr(), [1]);
+            let expected: Vec<_> = (0..200).filter(|i| i % 2 == 0).map(Some).collect();
+            assert_eq!(
+                read_ids(
+                    data,
+                    RowFilter::new(vec![panic_on_eval(mask, eq_str("hit"))]),
+                    None,
+                    None,
+                    RowSelectionPolicy::Selectors,
+                    false,
+                ),
+                expected
+            );
+        }
+
+        // FixedSizeBinary(0) / invalid type_length must return None / Err rather than panicking.
+        let flba0_type = Arc::new(
+            crate::schema::types::Type::primitive_type_builder(
+                "z",
+                PhysicalType::FIXED_LEN_BYTE_ARRAY,
+            )
+            .with_length(0)
+            .build()
+            .unwrap(),
+        );
+        let flba0_desc = ColumnDescriptor::new(
+            flba0_type,
+            0,
+            0,
+            crate::schema::types::ColumnPath::new(vec!["z".to_string()]),
+        );
+        let z_scalar = Scalar::new(Arc::new(
+            FixedSizeBinaryArray::try_from_iter([&[][..]].into_iter()).unwrap(),
+        ) as ArrayRef);
+        assert!(
+            bind_pushdown_expr(
+                &PushdownExpr::eq(z_scalar),
+                &flba0_desc,
+                &DataType::FixedSizeBinary(0)
+            )
+            .is_none()
+        );
+        assert!(
+            eval_dict_eq(
+                &BoundScalar::FixedLenByteArray(Bytes::new()),
+                &flba0_desc,
+                &[],
+                1
+            )
+            .is_err()
+        );
     }
 }

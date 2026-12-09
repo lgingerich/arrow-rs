@@ -784,11 +784,16 @@ pub struct ByteViewArrayDecoderFrse {
     row_count: usize,
 }
 
+struct FrseByteViewDictCache {
+    dict_views: Vec<u128>,
+    dict_buffer: Option<Buffer>,
+}
+
 enum FrseByteViewState {
     WholeDictionary {
         block: frse::FrseBlock,
-        dict_views: Vec<u128>,
-        dict_buffer: Option<Buffer>,
+        validate_utf8: bool,
+        dict_cache: Option<FrseByteViewDictCache>,
     },
     Framed {
         block: frse::FrseBlock,
@@ -828,45 +833,11 @@ impl ByteViewArrayDecoderFrse {
             ));
         }
 
-        let state = if let Some(export) = block.as_whole_dictionary() {
-            let dict_data = export.dictionary_data();
-            let dict_offsets = export.dictionary_offsets();
-            if validate_utf8 {
-                for pair in dict_offsets.windows(2) {
-                    let s = pair[0] as usize;
-                    let e = pair[1] as usize;
-                    check_utf8_value_start(&dict_data[s..e])?;
-                }
-                check_valid_utf8(dict_data)?;
-            }
-
-            let mut dict_views = Vec::with_capacity(export.dictionary_count() as usize);
-            let mut any_long = false;
-            for pair in dict_offsets.windows(2) {
-                let s = pair[0] as usize;
-                let e = pair[1] as usize;
-                let bytes = &dict_data[s..e];
-                if bytes.len() > 12 {
-                    any_long = true;
-                }
-                dict_views.push(make_view(bytes, 0, pair[0]));
-            }
-
-            let dict_buffer = if any_long {
-                if dict_data.len() > i32::MAX as usize {
-                    return Err(general_err!(
-                        "Invalid FRSE page: dictionary buffer exceeds i32::MAX"
-                    ));
-                }
-                Some(Buffer::from_slice_ref(dict_data))
-            } else {
-                None
-            };
-
+        let state = if block.whole_dictionary_count().is_some() {
             FrseByteViewState::WholeDictionary {
                 block,
-                dict_views,
-                dict_buffer,
+                validate_utf8,
+                dict_cache: None,
             }
         } else {
             FrseByteViewState::Framed {
@@ -885,6 +856,50 @@ impl ByteViewArrayDecoderFrse {
         })
     }
 
+    fn build_dict_cache(
+        export: &frse::WholeDictionaryExport<'_>,
+        validate_utf8: bool,
+    ) -> Result<FrseByteViewDictCache> {
+        let dict_data = export.dictionary_data();
+        let dict_offsets = export.dictionary_offsets();
+        if validate_utf8 {
+            for pair in dict_offsets.windows(2) {
+                let s = pair[0] as usize;
+                let e = pair[1] as usize;
+                check_utf8_value_start(&dict_data[s..e])?;
+            }
+            check_valid_utf8(dict_data)?;
+        }
+
+        let mut dict_views = Vec::with_capacity(export.dictionary_count() as usize);
+        let mut any_long = false;
+        for pair in dict_offsets.windows(2) {
+            let s = pair[0] as usize;
+            let e = pair[1] as usize;
+            let bytes = &dict_data[s..e];
+            if bytes.len() > 12 {
+                any_long = true;
+            }
+            dict_views.push(make_view(bytes, 0, pair[0]));
+        }
+
+        let dict_buffer = if any_long {
+            if dict_data.len() > i32::MAX as usize {
+                return Err(general_err!(
+                    "Invalid FRSE page: dictionary buffer exceeds i32::MAX"
+                ));
+            }
+            Some(Buffer::from_slice_ref(dict_data))
+        } else {
+            None
+        };
+
+        Ok(FrseByteViewDictCache {
+            dict_views,
+            dict_buffer,
+        })
+    }
+
     fn read(&mut self, output: &mut ViewBuffer, len: usize) -> Result<usize> {
         let remaining = self.row_count.saturating_sub(self.offset);
         let to_read = len.min(remaining);
@@ -900,15 +915,21 @@ impl ByteViewArrayDecoderFrse {
         match &mut self.state {
             FrseByteViewState::WholeDictionary {
                 block,
-                dict_views,
-                dict_buffer,
+                validate_utf8,
+                dict_cache,
             } => {
                 let export = block
                     .as_whole_dictionary()
                     .ok_or_else(|| general_err!("FRSE block lost WholeDictionary state"))?;
 
+                let cache = match dict_cache {
+                    Some(cache) => cache,
+                    None => dict_cache.insert(Self::build_dict_cache(&export, *validate_utf8)?),
+                };
+                let dict_views = cache.dict_views.as_slice();
+
                 output.flush_staging();
-                let buffer_id = match dict_buffer {
+                let buffer_id = match &cache.dict_buffer {
                     Some(dict_buf) => {
                         if output.buffers.last().is_some_and(|b| b.ptr_eq(dict_buf)) {
                             output.buffers.len() as u32 - 1
@@ -931,32 +952,32 @@ impl ByteViewArrayDecoderFrse {
                     };
                     let chunk_end = next_boundary.min(end);
                     let chunk_len = (chunk_end - row_offset) as usize;
+                    let ids = &mut id_chunk[..chunk_len];
                     export
-                        .unpack_ids_range(row_offset..chunk_end, &mut id_chunk[..chunk_len])
+                        .unpack_ids_range(row_offset..chunk_end, ids)
                         .map_err(|e| general_err!("FRSE decode error: {e}"))?;
 
+                    let max_id = ids.iter().copied().max().unwrap_or(0) as usize;
+                    if max_id >= dict_views.len() {
+                        return Err(general_err!("Invalid FRSE dictionary id: {max_id}"));
+                    }
+
                     if buffer_id == 0 {
-                        for &dict_id in &id_chunk[..chunk_len] {
-                            let view = *dict_views.get(dict_id as usize).ok_or_else(|| {
-                                general_err!("Invalid FRSE dictionary id: {dict_id}")
-                            })?;
-                            output.views.push(view);
-                        }
+                        output
+                            .views
+                            .extend(ids.iter().map(|&dict_id| dict_views[dict_id as usize]));
                     } else {
                         // Template views use buffer_index = 0 (bits 64..96), so OR patches
                         // buffer_index in place for non-inlined views (len > 12).
                         let buffer_id_bits = u128::from(buffer_id) << 64;
-                        for &dict_id in &id_chunk[..chunk_len] {
-                            let view = *dict_views.get(dict_id as usize).ok_or_else(|| {
-                                general_err!("Invalid FRSE dictionary id: {dict_id}")
-                            })?;
-                            let patched = if (view as u32) <= 12 {
+                        output.views.extend(ids.iter().map(|&dict_id| {
+                            let view = dict_views[dict_id as usize];
+                            if (view as u32) <= 12 {
                                 view
                             } else {
                                 view | buffer_id_bits
-                            };
-                            output.views.push(patched);
-                        }
+                            }
+                        }));
                     }
                     row_offset = chunk_end;
                 }
@@ -1284,10 +1305,16 @@ mod tests {
         let (page, block) = encode_frse_page(&rows);
         assert!(block.as_whole_dictionary().is_some());
 
-        let err = ByteViewArrayDecoderFrse::new(page.clone(), rows.len(), Some(rows.len()), true);
+        // Page open and skip are lazy; invalid UTF-8 is rejected on first read().
+        let mut decoder =
+            ByteViewArrayDecoderFrse::new(page.clone(), rows.len(), Some(rows.len()), true)
+                .unwrap();
+        assert_eq!(decoder.skip(10).unwrap(), 10);
+        let mut output = ViewBuffer::with_capacity(0);
+        let err = decoder.read(&mut output, rows.len());
         assert!(
             err.is_err(),
-            "expected invalid UTF-8 error for WholeDictionary"
+            "expected invalid UTF-8 error on first read for WholeDictionary"
         );
 
         // Same page succeeds when UTF-8 validation is disabled (BinaryView).
@@ -1302,6 +1329,142 @@ mod tests {
             .unwrap();
         let actual: Vec<&[u8]> = bins.iter().map(|v| v.unwrap()).collect();
         assert_eq!(actual, rows);
+    }
+
+    #[test]
+    fn test_byte_view_array_frse_whole_dictionary_lazy_skip_and_nulls() {
+        let dict_entries: [&[u8]; 4] = [
+            b"short",
+            b"twelve_bytes",
+            b"long_dictionary_entry_for_lazy_skip_and_null_testing",
+            b"another_long_entry_exceeding_inline_threshold",
+        ];
+        let rows: Vec<&[u8]> = (0..180)
+            .map(|i| dict_entries[i % dict_entries.len()])
+            .collect();
+        let (page, block) = encode_frse_page(&rows);
+        assert!(block.whole_dictionary_count().is_some());
+
+        // Skipping the entire page never materializes dict_cache.
+        let mut skip_decoder =
+            ByteViewArrayDecoderFrse::new(page.clone(), rows.len(), Some(rows.len()), true)
+                .unwrap();
+        assert!(matches!(
+            skip_decoder.state,
+            FrseByteViewState::WholeDictionary {
+                dict_cache: None,
+                ..
+            }
+        ));
+        assert_eq!(skip_decoder.skip(100).unwrap(), 100);
+        assert_eq!(skip_decoder.skip(100).unwrap(), 80);
+        assert_eq!(skip_decoder.skip(10).unwrap(), 0);
+        assert_eq!(skip_decoder.offset, rows.len());
+        assert!(matches!(
+            skip_decoder.state,
+            FrseByteViewState::WholeDictionary {
+                dict_cache: None,
+                ..
+            }
+        ));
+
+        // Interleaved skip() + read() with nulls for both Utf8View and BinaryView,
+        // verifying lazy initialization on first read() and reuse across subsequent reads.
+        for (validate_utf8, arrow_type) in
+            [(true, ArrowType::Utf8View), (false, ArrowType::BinaryView)]
+        {
+            let mut decoder = ByteViewArrayDecoderFrse::new(
+                page.clone(),
+                rows.len(),
+                Some(rows.len()),
+                validate_utf8,
+            )
+            .unwrap();
+            assert!(matches!(
+                decoder.state,
+                FrseByteViewState::WholeDictionary {
+                    dict_cache: None,
+                    ..
+                }
+            ));
+
+            // Skip before first read keeps dict_cache uninitialized.
+            assert_eq!(decoder.skip(15).unwrap(), 15);
+            assert!(matches!(
+                decoder.state,
+                FrseByteViewState::WholeDictionary {
+                    dict_cache: None,
+                    ..
+                }
+            ));
+
+            let mut output = ViewBuffer::with_capacity(0);
+            assert_eq!(decoder.read(&mut output, 4).unwrap(), 4);
+            assert!(matches!(
+                decoder.state,
+                FrseByteViewState::WholeDictionary {
+                    dict_cache: Some(_),
+                    ..
+                }
+            ));
+            let dict_views_ptr = match &decoder.state {
+                FrseByteViewState::WholeDictionary {
+                    dict_cache: Some(cache),
+                    ..
+                } => cache.dict_views.as_ptr(),
+                _ => unreachable!(),
+            };
+
+            assert_eq!(decoder.skip(65).unwrap(), 65);
+            assert_eq!(decoder.read(&mut output, 3).unwrap(), 3);
+            let dict_views_ptr_after = match &decoder.state {
+                FrseByteViewState::WholeDictionary {
+                    dict_cache: Some(cache),
+                    ..
+                } => cache.dict_views.as_ptr(),
+                _ => unreachable!(),
+            };
+            assert_eq!(dict_views_ptr, dict_views_ptr_after);
+
+            // Pad with nulls into a 10-element array (7 non-nulls, 3 nulls).
+            let valid = [
+                true, false, true, true, false, true, true, true, false, true,
+            ];
+            let valid_buffer = Buffer::from_iter(valid.iter().copied());
+            output
+                .pad_nulls(0, 7, valid.len(), valid_buffer.as_slice())
+                .unwrap();
+            let array = output.into_array(Some(valid_buffer), &arrow_type);
+
+            let expected_values: Vec<&[u8]> = rows[15..19]
+                .iter()
+                .chain(rows[84..87].iter())
+                .copied()
+                .collect();
+            let mut val_iter = expected_values.into_iter();
+            let expected: Vec<Option<&[u8]>> = valid
+                .iter()
+                .map(|&v| if v { val_iter.next() } else { None })
+                .collect();
+
+            match arrow_type {
+                ArrowType::Utf8View => {
+                    let strings = array.as_any().downcast_ref::<StringViewArray>().unwrap();
+                    let actual: Vec<Option<&[u8]>> =
+                        strings.iter().map(|v| v.map(str::as_bytes)).collect();
+                    assert_eq!(actual, expected);
+                }
+                ArrowType::BinaryView => {
+                    let bins = array
+                        .as_any()
+                        .downcast_ref::<arrow_array::BinaryViewArray>()
+                        .unwrap();
+                    let actual: Vec<Option<&[u8]>> = bins.iter().collect();
+                    assert_eq!(actual, expected);
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]

@@ -609,6 +609,7 @@ pub struct ByteArrayDecoderFrse {
 enum FrseByteArrayState {
     WholeDictionary {
         block: frse::FrseBlock,
+        needs_utf8_validation: bool,
     },
     Framed {
         block: frse::FrseBlock,
@@ -648,18 +649,11 @@ impl ByteArrayDecoderFrse {
             ));
         }
 
-        let state = if let Some(export) = block.as_whole_dictionary() {
-            if validate_utf8 {
-                let dict_data = export.dictionary_data();
-                let dict_offsets = export.dictionary_offsets();
-                for pair in dict_offsets.windows(2) {
-                    let s = pair[0] as usize;
-                    let e = pair[1] as usize;
-                    check_utf8_value_start(&dict_data[s..e])?;
-                }
-                check_valid_utf8(dict_data)?;
+        let state = if block.whole_dictionary_count().is_some() {
+            FrseByteArrayState::WholeDictionary {
+                block,
+                needs_utf8_validation: validate_utf8,
             }
-            FrseByteArrayState::WholeDictionary { block }
         } else {
             FrseByteArrayState::Framed {
                 block,
@@ -694,12 +688,24 @@ impl ByteArrayDecoderFrse {
             .map_err(|_| general_err!("Invalid FRSE page: row offset overflow"))?;
 
         match &mut self.state {
-            FrseByteArrayState::WholeDictionary { block } => {
+            FrseByteArrayState::WholeDictionary {
+                block,
+                needs_utf8_validation,
+            } => {
                 let export = block
                     .as_whole_dictionary()
                     .ok_or_else(|| general_err!("FRSE block lost WholeDictionary state"))?;
                 let dict_data = export.dictionary_data();
                 let dict_offsets = export.dictionary_offsets();
+                if *needs_utf8_validation {
+                    for pair in dict_offsets.windows(2) {
+                        let s = pair[0] as usize;
+                        let e = pair[1] as usize;
+                        check_utf8_value_start(&dict_data[s..e])?;
+                    }
+                    check_valid_utf8(dict_data)?;
+                    *needs_utf8_validation = false;
+                }
 
                 let row_count = self.row_count.max(1);
                 let estimated_bytes = if to_read >= row_count {
@@ -1204,16 +1210,25 @@ mod tests {
         let actual: Vec<&[u8]> = strings.iter().map(|v| v.unwrap().as_bytes()).collect();
         assert_eq!(actual, expected);
 
-        // Invalid UTF-8 in WholeDictionary is rejected at page open when validate_utf8 = true.
+        // Invalid UTF-8 in WholeDictionary is validated lazily on first read() when validate_utf8 = true.
         let bad_dict: [&[u8]; 3] = [b"ok", b"also_ok", b"bad_\xff\xfe_utf8"];
         let bad_rows: Vec<&[u8]> = (0..150).map(|i| bad_dict[i % bad_dict.len()]).collect();
         let (bad_page, bad_block) = encode_frse_page(&bad_rows);
         assert!(bad_block.as_whole_dictionary().is_some());
 
-        assert!(
+        let mut bad_decoder =
             ByteArrayDecoderFrse::new(bad_page.clone(), bad_rows.len(), Some(bad_rows.len()), true)
-                .is_err()
-        );
+                .unwrap();
+        assert_eq!(bad_decoder.skip(10).unwrap(), 10);
+        let mut bad_output = OffsetBuffer::<i32>::with_capacity(0);
+        assert!(bad_decoder.read(&mut bad_output, bad_rows.len()).is_err());
+
+        // Skipping the entire WholeDictionary page without reading succeeds without validating UTF-8.
+        let mut skip_decoder =
+            ByteArrayDecoderFrse::new(bad_page.clone(), bad_rows.len(), Some(bad_rows.len()), true)
+                .unwrap();
+        assert_eq!(skip_decoder.skip(bad_rows.len()).unwrap(), bad_rows.len());
+        assert_eq!(skip_decoder.skip(10).unwrap(), 0);
 
         // Same page decodes cleanly as Binary when validate_utf8 = false.
         let mut bin_decoder =

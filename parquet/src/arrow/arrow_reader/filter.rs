@@ -287,10 +287,10 @@ impl RowFilter {
         };
 
         for predicate in self.predicates {
-            if group
-                .last()
-                .is_some_and(|last| last.projection() != predicate.projection())
-            {
+            if group.last().is_some_and(|last| {
+                last.projection() != predicate.projection()
+                    || last.pushdown_expr().is_some() != predicate.pushdown_expr().is_some()
+            }) {
                 flush_group(&mut group);
             }
             group.push(predicate);
@@ -553,12 +553,32 @@ mod tests {
         let a = ProjectionMask::leaves(&schema, [0]);
         let b = ProjectionMask::leaves(&schema, [1]);
 
-        let filter =
-            RowFilter::new(vec![accept_all(a), accept_all(b)]).fuse_same_projection(&schema);
+        let filter = RowFilter::new(vec![accept_all(a.clone()), accept_all(b)])
+            .fuse_same_projection(&schema);
         assert_eq!(filter.predicates().len(), 2);
 
         let filter = RowFilter::new(vec![]).fuse_same_projection(&schema);
         assert!(filter.predicates().is_empty());
+
+        // Do not fuse pushdown and non-pushdown predicates on the same column.
+        let scalar = Scalar::new(Arc::new(Int32Array::from(vec![1])) as ArrayRef);
+        let pushdown_a: Box<dyn ArrowPredicate> = Box::new(
+            ArrowPredicateFn::new(a.clone(), |batch| {
+                Ok(BooleanArray::from(vec![true; batch.num_rows()]))
+            })
+            .with_pushdown_expr(PushdownExpr::eq(scalar.clone())),
+        );
+        let pushdown_a2: Box<dyn ArrowPredicate> = Box::new(
+            ArrowPredicateFn::new(a.clone(), |batch| {
+                Ok(BooleanArray::from(vec![true; batch.num_rows()]))
+            })
+            .with_pushdown_expr(PushdownExpr::eq(scalar)),
+        );
+        let mixed = RowFilter::new(vec![pushdown_a, pushdown_a2, accept_all(a)])
+            .fuse_same_projection(&schema);
+        assert_eq!(mixed.predicates().len(), 2);
+        assert!(mixed.predicates()[0].pushdown_expr().is_some());
+        assert!(mixed.predicates()[1].pushdown_expr().is_none());
     }
 
     fn int_batch(values: impl IntoIterator<Item = i32>) -> RecordBatch {

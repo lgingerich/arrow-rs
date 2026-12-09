@@ -1387,7 +1387,7 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
 
         // Update selection based on any filters
         let parquet_schema = reader.metadata.file_metadata().schema_descr();
-        let mut filter = filter.map(|f| f.fuse_same_projection(parquet_schema));
+        let mut filter = filter;
         if let Some(filter) = filter.as_mut() {
             for predicate in &mut filter.predicates {
                 // break early if we have ruled out all rows

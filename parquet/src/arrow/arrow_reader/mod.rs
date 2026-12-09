@@ -1359,7 +1359,7 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
             batch_size,
             row_group_plan,
             projection,
-            filter,
+            mut filter,
             row_selection_policy,
             limit,
             offset,
@@ -1387,7 +1387,6 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
 
         // Update selection based on any filters
         let parquet_schema = reader.metadata.file_metadata().schema_descr();
-        let mut filter = filter;
         if let Some(filter) = filter.as_mut() {
             for predicate in &mut filter.predicates {
                 // break early if we have ruled out all rows
@@ -1395,23 +1394,12 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
                     break;
                 }
 
-                if let Some(expr) = predicate.pushdown_expr()
-                    && let Some(leaf_idx) =
-                        encoded_filter::single_leaf_column(predicate.projection(), parquet_schema)
-                    && reader
-                        .row_groups()
-                        .all(|rg| encoded_filter::is_all_dictionary_encoded(rg.column(leaf_idx)))
-                    && let Some(arrow_type) = encoded_filter::resolve_leaf_arrow_type(
-                        fields.as_deref(),
-                        parquet_schema.column(leaf_idx).as_ref(),
-                        leaf_idx,
-                    )
-                    && let Some(bound) = encoded_filter::bind_pushdown_expr(
-                        expr,
-                        parquet_schema.column(leaf_idx).as_ref(),
-                        &arrow_type,
-                    )
-                {
+                if let Some((leaf_idx, bound)) = encoded_filter::try_bind_predicate(
+                    predicate.as_ref(),
+                    parquet_schema,
+                    fields.as_deref(),
+                    reader.row_groups(),
+                ) {
                     plan_builder = plan_builder.with_encoded_predicate(
                         &reader,
                         leaf_idx,
@@ -1420,6 +1408,9 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
                         reader.num_rows(),
                     )?;
                 } else {
+                    let mut cache_projection = predicate.projection().clone();
+                    cache_projection.intersect(&projection);
+
                     let array_reader = ArrayReaderBuilder::new(&reader, &metrics)
                         .with_batch_size(batch_size)
                         .with_parquet_metadata(&reader.metadata)

@@ -8,9 +8,7 @@ mod stages;
 
 use crate::arrow::ProjectionMask;
 use crate::arrow::array_reader::{ArrayReaderBuilder, CacheOptions, RowGroupCache};
-use crate::arrow::arrow_reader::encoded_filter::{
-    bind_pushdown_expr, is_all_dictionary_encoded, resolve_leaf_arrow_type, single_leaf_column,
-};
+use crate::arrow::arrow_reader::encoded_filter::try_bind_predicate;
 use crate::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use crate::arrow::arrow_reader::selection::{LoadedRowRanges, RowSelectionStrategy};
 use crate::arrow::arrow_reader::{
@@ -581,23 +579,12 @@ impl RowGroupReaderBuilder {
                     .flatten();
 
                 let parquet_schema = self.metadata.file_metadata().schema_descr();
-                if let Some(expr) = predicate.pushdown_expr()
-                    && let Some(leaf_idx) =
-                        single_leaf_column(predicate.projection(), parquet_schema)
-                    && is_all_dictionary_encoded(
-                        self.metadata.row_group(row_group_idx).column(leaf_idx),
-                    )
-                    && let Some(arrow_type) = resolve_leaf_arrow_type(
-                        self.fields.as_deref(),
-                        parquet_schema.column(leaf_idx).as_ref(),
-                        leaf_idx,
-                    )
-                    && let Some(bound) = bind_pushdown_expr(
-                        expr,
-                        parquet_schema.column(leaf_idx).as_ref(),
-                        &arrow_type,
-                    )
-                {
+                if let Some((leaf_idx, bound)) = try_bind_predicate(
+                    predicate,
+                    parquet_schema,
+                    self.fields.as_deref(),
+                    std::iter::once(self.metadata.row_group(row_group_idx)),
+                ) {
                     plan_builder = plan_builder.with_encoded_predicate(
                         &row_group,
                         leaf_idx,
@@ -894,27 +881,14 @@ impl RowGroupReaderBuilder {
         for predicate in &filter.predicates {
             // Encoded pushdown predicates that bind and execute directly on dictionary
             // pages do not populate the Arrow predicate cache.
-            if let Some(expr) = predicate.pushdown_expr()
-                && let Some(leaf_idx) = single_leaf_column(predicate.projection(), schema_descr)
+            let rg_slice = match row_group_idx {
+                Some(rg) => std::slice::from_ref(metadata.row_group(rg)),
+                None => metadata.row_groups(),
+            };
+            if try_bind_predicate(predicate.as_ref(), schema_descr, fields, rg_slice.iter())
+                .is_some()
             {
-                let all_dict = match row_group_idx {
-                    Some(rg) => is_all_dictionary_encoded(metadata.row_group(rg).column(leaf_idx)),
-                    None => metadata
-                        .row_groups()
-                        .iter()
-                        .all(|rg| is_all_dictionary_encoded(rg.column(leaf_idx))),
-                };
-                if all_dict
-                    && let Some(arrow_type) = resolve_leaf_arrow_type(
-                        fields,
-                        schema_descr.column(leaf_idx).as_ref(),
-                        leaf_idx,
-                    )
-                    && bind_pushdown_expr(expr, schema_descr.column(leaf_idx).as_ref(), &arrow_type)
-                        .is_some()
-                {
-                    continue;
-                }
+                continue;
             }
             match &mut cache_projection {
                 Some(mask) => mask.union(predicate.projection()),

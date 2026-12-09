@@ -120,6 +120,19 @@ impl ParquetField {
             ParquetFieldType::Virtual(_) => None,
         }
     }
+
+    /// Returns the Arrow [`DataType`] for a top-level primitive leaf column at `leaf_idx`, if present.
+    pub(crate) fn top_level_leaf_arrow_type(&self, leaf_idx: usize) -> Option<&DataType> {
+        let ParquetFieldType::Group { children } = &self.field_type else {
+            return None;
+        };
+        children.iter().find_map(|child| match child.field_type {
+            ParquetFieldType::Primitive { col_idx, .. } if col_idx == leaf_idx => {
+                Some(&child.arrow_type)
+            }
+            _ => None,
+        })
+    }
 }
 
 /// Types of virtual columns that can be computed at read time

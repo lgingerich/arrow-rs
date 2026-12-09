@@ -22,21 +22,39 @@ use half::f16;
 
 use crate::arrow::ProjectionMask;
 use crate::arrow::array_reader::RowGroups;
-use crate::arrow::arrow_reader::{CompareOp, PushdownExpr, RowSelection, RowSelector};
+use crate::arrow::arrow_reader::{ArrowPredicate, CompareOp, PushdownExpr, RowSelection};
 use crate::arrow::record_reader::definition_levels::{
     DefinitionLevelBuffer, DefinitionLevelBufferDecoder,
 };
-use crate::arrow::schema::{ParquetField, ParquetFieldType, parquet_to_arrow_field};
+use crate::arrow::schema::{ParquetField, parquet_to_arrow_field};
 use crate::basic::{Encoding, PageType, Type as PhysicalType};
 use crate::column::reader::GenericColumnReader;
 use crate::column::reader::decoder::{ColumnValueDecoder, RepetitionLevelDecoderImpl};
 use crate::encodings::rle::{MAX_RLE_DICTIONARY_BIT_WIDTH, RleDecoder, RleRun};
 use crate::errors::{ParquetError, Result};
-use crate::file::metadata::ColumnChunkMetaData;
+use crate::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
 use crate::schema::types::{ColumnDescPtr, ColumnDescriptor, SchemaDescriptor};
 
 /// Batch size used when scanning a row group without a prior [`RowSelection`].
 const UNFILTERED_CHUNK_ROWS: usize = 8_192;
+
+/// Attempts to bind `predicate`'s [`PushdownExpr`] against `parquet_schema` and `row_groups`.
+pub(crate) fn try_bind_predicate<'a>(
+    predicate: &dyn ArrowPredicate,
+    parquet_schema: &SchemaDescriptor,
+    fields: Option<&ParquetField>,
+    mut row_groups: impl Iterator<Item = &'a RowGroupMetaData>,
+) -> Option<(usize, BoundExpr)> {
+    let expr = predicate.pushdown_expr()?;
+    let leaf_idx = single_leaf_column(predicate.projection(), parquet_schema)?;
+    if !row_groups.all(|rg| is_all_dictionary_encoded(rg.column(leaf_idx))) {
+        return None;
+    }
+    let col_desc = parquet_schema.column(leaf_idx);
+    let arrow_type = resolve_leaf_arrow_type(fields, col_desc.as_ref(), leaf_idx)?;
+    let bound = bind_pushdown_expr(expr, col_desc.as_ref(), &arrow_type)?;
+    Some((leaf_idx, bound))
+}
 
 /// Returns the single top-level, non-repeated leaf column index if `projection`
 /// is eligible for encoded predicate pushdown.
@@ -83,23 +101,13 @@ pub(crate) fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool 
 }
 
 /// Resolves the Arrow [`ArrowType`] for a top-level leaf column `leaf_idx`.
-pub(crate) fn resolve_leaf_arrow_type(
+fn resolve_leaf_arrow_type(
     fields: Option<&ParquetField>,
     col_desc: &ColumnDescriptor,
     leaf_idx: usize,
 ) -> Option<ArrowType> {
-    if let Some(ParquetField {
-        field_type: ParquetFieldType::Group { children },
-        ..
-    }) = fields
-    {
-        for child in children {
-            if let ParquetFieldType::Primitive { col_idx, .. } = child.field_type
-                && col_idx == leaf_idx
-            {
-                return Some(child.arrow_type.clone());
-            }
-        }
+    if let Some(dt) = fields.and_then(|f| f.top_level_leaf_arrow_type(leaf_idx)) {
+        return Some(dt.clone());
     }
     parquet_to_arrow_field(col_desc)
         .ok()
@@ -186,18 +194,8 @@ pub(crate) fn bind_pushdown_expr(
     }
 }
 
-fn is_utf8_type(dt: &ArrowType) -> bool {
-    matches!(
-        dt,
-        ArrowType::Utf8 | ArrowType::LargeUtf8 | ArrowType::Utf8View
-    )
-}
-
-fn is_binary_type(dt: &ArrowType) -> bool {
-    matches!(
-        dt,
-        ArrowType::Binary | ArrowType::LargeBinary | ArrowType::BinaryView
-    )
+fn is_var_binary_type(dt: &ArrowType) -> bool {
+    dt.is_binary() && !matches!(dt, ArrowType::FixedSizeBinary(_))
 }
 
 fn bind_scalar(
@@ -207,8 +205,8 @@ fn bind_scalar(
 ) -> Option<BoundScalar> {
     let scalar_type = arr.data_type();
     let compatible = scalar_type == arrow_type
-        || (is_utf8_type(scalar_type) && is_utf8_type(arrow_type))
-        || (is_binary_type(scalar_type) && is_binary_type(arrow_type));
+        || (scalar_type.is_string() && arrow_type.is_string())
+        || (is_var_binary_type(scalar_type) && is_var_binary_type(arrow_type));
     if !compatible {
         return None;
     }
@@ -568,7 +566,6 @@ struct FilterValueDecoder {
     expr: BoundExpr,
     dict: Option<(DictMatch, u32)>,
     page: Option<PageFilterDecoder>,
-    rle_scratch: [u32; 1024],
 }
 
 enum PageFilterDecoder {
@@ -586,7 +583,6 @@ impl FilterValueDecoder {
             expr,
             dict: None,
             page: None,
-            rle_scratch: [0u32; 1024],
         }
     }
 
@@ -609,8 +605,8 @@ impl FilterValueDecoder {
 impl ColumnValueDecoder for FilterValueDecoder {
     type Buffer = BooleanBufferBuilder;
 
-    fn new(_col: &ColumnDescPtr) -> Self {
-        unreachable!("FilterValueDecoder must be constructed via FilterValueDecoder::with_expr")
+    fn new(col: &ColumnDescPtr) -> Self {
+        Self::with_expr(col.clone(), BoundExpr::And(Vec::new()))
     }
 
     fn set_dict(
@@ -680,14 +676,7 @@ impl ColumnValueDecoder for FilterValueDecoder {
             PageFilterDecoder::Dict { rle, value_data } => {
                 let (dict_match, dict_len) = self.dict.as_ref().unwrap();
                 let rle = get_or_init_rle(rle, value_data)?;
-                eval_rle_into(
-                    rle,
-                    num_values,
-                    &mut self.rle_scratch,
-                    *dict_len,
-                    dict_match,
-                    out,
-                )?;
+                eval_rle_into(rle, num_values, *dict_len, dict_match, out)?;
             }
         }
         Ok(num_values)
@@ -715,6 +704,12 @@ impl ColumnValueDecoder for FilterValueDecoder {
     }
 }
 
+type FilterColumnReader = GenericColumnReader<
+    RepetitionLevelDecoderImpl,
+    DefinitionLevelBufferDecoder,
+    FilterValueDecoder,
+>;
+
 /// Evaluates `expr` directly on encoded pages for `leaf_idx` using
 /// [`GenericColumnReader`] and [`FilterValueDecoder`].
 pub(crate) fn evaluate_encoded_predicate(
@@ -729,306 +724,298 @@ pub(crate) fn evaluate_encoded_predicate(
         .file_metadata()
         .schema_descr()
         .column(leaf_idx);
-    let max_def_level = col_desc.max_def_level();
-    let null_matches = expr.eval_null().is_true();
+    EncodedFilterEvaluator::new(col_desc, expr, limit).evaluate(
+        row_groups,
+        leaf_idx,
+        prior_selection,
+    )
+}
 
-    let mut remaining_selection = prior_selection.cloned();
-    let mut filters: Vec<BooleanArray> = Vec::new();
-    let mut processed_rows: usize = 0;
-    let mut matched_rows: usize = 0;
+struct EncodedFilterEvaluator<'a> {
+    col_desc: ColumnDescPtr,
+    expr: &'a BoundExpr,
+    null_matches: bool,
+    limit: Option<usize>,
+    def_buf: Option<DefinitionLevelBuffer>,
+    non_null_out: BooleanBufferBuilder,
+    filters: Vec<BooleanArray>,
+    processed_rows: usize,
+    matched_rows: usize,
+}
 
-    let mut def_buf =
-        (max_def_level > 0).then(|| DefinitionLevelBuffer::new(&col_desc, max_def_level == 1));
-    let mut non_null_out = BooleanBufferBuilder::new(0);
+impl<'a> EncodedFilterEvaluator<'a> {
+    fn new(col_desc: ColumnDescPtr, expr: &'a BoundExpr, limit: Option<usize>) -> Self {
+        let max_def_level = col_desc.max_def_level();
+        let def_buf =
+            (max_def_level > 0).then(|| DefinitionLevelBuffer::new(&col_desc, max_def_level == 1));
+        Self {
+            col_desc,
+            expr,
+            null_matches: expr.eval_null().is_true(),
+            limit,
+            def_buf,
+            non_null_out: BooleanBufferBuilder::new(0),
+            filters: Vec::new(),
+            processed_rows: 0,
+            matched_rows: 0,
+        }
+    }
 
-    let rg_metas: Vec<_> = row_groups.row_groups().collect();
-    for (rg_meta, page_reader_res) in rg_metas
-        .into_iter()
-        .zip(row_groups.column_chunks(leaf_idx)?)
-    {
-        if limit.is_some_and(|lim| matched_rows >= lim)
-            || remaining_selection
-                .as_ref()
-                .is_some_and(|s| !s.selects_any())
+    fn evaluate(
+        mut self,
+        row_groups: &dyn RowGroups,
+        leaf_idx: usize,
+        prior_selection: Option<&RowSelection>,
+    ) -> Result<(Vec<BooleanArray>, usize)> {
+        let mut remaining_selection = prior_selection.cloned();
+        let rg_metas: Vec<_> = row_groups.row_groups().collect();
+
+        for (rg_meta, page_reader_res) in rg_metas
+            .into_iter()
+            .zip(row_groups.column_chunks(leaf_idx)?)
         {
-            break;
+            if self.limit_reached()
+                || remaining_selection
+                    .as_ref()
+                    .is_some_and(|s| !s.selects_any())
+            {
+                break;
+            }
+
+            let rg_rows = rg_meta.num_rows() as usize;
+            let rg_sel = match remaining_selection.as_mut() {
+                Some(rem) => {
+                    let sel = rem.split_off(rg_rows);
+                    if !sel.selects_any() {
+                        continue;
+                    }
+                    Some(sel)
+                }
+                None => None,
+            };
+
+            let max_def = self.col_desc.max_def_level();
+            let def_decoder =
+                (max_def > 0).then(|| DefinitionLevelBufferDecoder::new(max_def, max_def == 1));
+            let mut col_reader = FilterColumnReader::new_with_decoders(
+                self.col_desc.clone(),
+                page_reader_res?,
+                FilterValueDecoder::with_expr(self.col_desc.clone(), self.expr.clone()),
+                def_decoder,
+                None,
+            );
+
+            if self.eval_row_group(&mut col_reader, rg_rows, rg_sel)? {
+                break;
+            }
         }
 
-        let rg_rows = rg_meta.num_rows() as usize;
-        let rg_sel = match remaining_selection.as_mut() {
-            Some(rem) => {
-                let sel = rem.split_off(rg_rows);
-                if !sel.selects_any() {
-                    continue;
-                }
-                Some(sel)
-            }
-            None => None,
-        };
+        Ok((self.filters, self.processed_rows))
+    }
 
-        let page_reader = page_reader_res?;
-        let def_decoder = (max_def_level > 0)
-            .then(|| DefinitionLevelBufferDecoder::new(max_def_level, max_def_level == 1));
-        let mut col_reader = GenericColumnReader::<
-            RepetitionLevelDecoderImpl,
-            DefinitionLevelBufferDecoder,
-            FilterValueDecoder,
-        >::new_with_decoders(
-            col_desc.clone(),
-            page_reader,
-            FilterValueDecoder::with_expr(col_desc.clone(), expr.clone()),
-            def_decoder,
-            None,
-        );
+    fn limit_reached(&self) -> bool {
+        self.limit.is_some_and(|lim| self.matched_rows >= lim)
+    }
 
-        // O(1) whole-row-group skip when every page in this chunk is dictionary-encoded
-        // and the dictionary match is constant (None or All).
-        if is_all_dictionary_encoded(rg_meta.column(leaf_idx)) {
-            col_reader.read_dictionary_if_next()?;
-            if let Some(const_val) = col_reader
-                .values_decoder()
-                .const_dict_chunk_result(null_matches)
-            {
-                let selected = rg_sel.as_ref().map(|s| s.row_count()).unwrap_or(rg_rows);
-                if selected > 0 {
-                    let buf = if const_val {
-                        BooleanBuffer::new_set(selected)
-                    } else {
-                        BooleanBuffer::new_unset(selected)
-                    };
-                    if push_filter(
-                        BooleanArray::new(buf, None),
-                        limit,
-                        &mut processed_rows,
-                        &mut matched_rows,
-                        &mut filters,
-                    ) {
-                        break;
-                    }
-                }
-                continue;
+    /// Evaluates one row group. Returns `true` if `self.limit` has been reached.
+    fn eval_row_group(
+        &mut self,
+        col_reader: &mut FilterColumnReader,
+        rg_rows: usize,
+        rg_sel: Option<RowSelection>,
+    ) -> Result<bool> {
+        // O(1) whole-row-group skip when the dictionary match is constant (None or All).
+        col_reader.read_dictionary_if_next()?;
+        if let Some(const_val) = col_reader
+            .values_decoder()
+            .const_dict_chunk_result(self.null_matches)
+        {
+            let selected = rg_sel.as_ref().map(|s| s.row_count()).unwrap_or(rg_rows);
+            if selected == 0 {
+                return Ok(false);
             }
+            let buf = if const_val {
+                BooleanBuffer::new_set(selected)
+            } else {
+                BooleanBuffer::new_unset(selected)
+            };
+            return Ok(self.push_filter(BooleanArray::new(buf, None)));
         }
 
         match rg_sel {
-            None => {
-                let mut remaining = rg_rows;
-                while remaining > 0 {
-                    let chunk = remaining.min(UNFILTERED_CHUNK_ROWS);
-                    let mut out = BooleanBufferBuilder::new(chunk);
-                    let read = read_selected_rows(
-                        &mut col_reader,
-                        chunk,
-                        def_buf.as_mut(),
-                        &mut non_null_out,
-                        null_matches,
-                        &mut out,
-                    )?;
-                    if read == 0 {
-                        break;
-                    }
-                    remaining -= read;
-                    if push_filter(
-                        BooleanArray::new(out.finish(), None),
-                        limit,
-                        &mut processed_rows,
-                        &mut matched_rows,
-                        &mut filters,
-                    ) {
-                        return Ok((filters, processed_rows));
-                    }
-                }
-            }
+            None => self.eval_unfiltered(col_reader, rg_rows),
             Some(sel) => {
                 let selected_rows = sel.row_count();
                 let mut out = BooleanBufferBuilder::new(selected_rows);
                 if let Some(mask) = sel.as_mask() {
-                    let mut chunk_out = BooleanBufferBuilder::new(UNFILTERED_CHUNK_ROWS);
-                    let mut pos = 0usize;
-                    while pos < mask.len() && out.len() < selected_rows {
-                        let chunk_len = (mask.len() - pos).min(UNFILTERED_CHUNK_ROWS);
-                        let chunk_mask = mask.slice(pos, chunk_len);
-                        let set_bits = chunk_mask.count_set_bits();
-                        if set_bits == 0 {
-                            let skipped = col_reader.skip_records(chunk_len)?;
-                            if skipped != chunk_len {
-                                return Err(general_err!(
-                                    "Expected to skip {chunk_len} rows, skipped {skipped}"
-                                ));
-                            }
-                        } else {
-                            chunk_out.truncate(0);
-                            let read = read_selected_rows(
-                                &mut col_reader,
-                                chunk_len,
-                                def_buf.as_mut(),
-                                &mut non_null_out,
-                                null_matches,
-                                &mut chunk_out,
-                            )?;
-                            if read != chunk_len {
-                                return Err(general_err!(
-                                    "Expected to read {chunk_len} rows, read {read}"
-                                ));
-                            }
-                            let chunk_slice = chunk_out.as_slice();
-                            if set_bits == chunk_len {
-                                out.append_packed_range(0..chunk_len, chunk_slice);
-                            } else {
-                                for (start, end) in chunk_mask.set_slices() {
-                                    out.append_packed_range(start..end, chunk_slice);
-                                }
-                            }
-                        }
-                        pos += chunk_len;
-                    }
+                    self.eval_mask(col_reader, mask, selected_rows, &mut out)?;
                 } else {
-                    for &selector in sel.iter() {
-                        if out.len() == selected_rows {
-                            break;
-                        }
-                        apply_selector(
-                            selector,
-                            &mut col_reader,
-                            def_buf.as_mut(),
-                            &mut non_null_out,
-                            null_matches,
-                            &mut out,
-                        )?;
+                    self.eval_selectors(col_reader, &sel, selected_rows, &mut out)?;
+                }
+                Ok(self.push_filter(BooleanArray::new(out.finish(), None)))
+            }
+        }
+    }
+
+    fn eval_unfiltered(
+        &mut self,
+        col_reader: &mut FilterColumnReader,
+        rg_rows: usize,
+    ) -> Result<bool> {
+        let mut remaining = rg_rows;
+        while remaining > 0 {
+            let chunk = remaining.min(UNFILTERED_CHUNK_ROWS);
+            let mut out = BooleanBufferBuilder::new(chunk);
+            let read = self.read_selected_rows(col_reader, chunk, &mut out)?;
+            if read == 0 {
+                break;
+            }
+            remaining -= read;
+            if self.push_filter(BooleanArray::new(out.finish(), None)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn eval_mask(
+        &mut self,
+        col_reader: &mut FilterColumnReader,
+        mask: &BooleanBuffer,
+        selected_rows: usize,
+        out: &mut BooleanBufferBuilder,
+    ) -> Result<()> {
+        let mut chunk_out = BooleanBufferBuilder::new(UNFILTERED_CHUNK_ROWS);
+        let mut pos = 0usize;
+        while pos < mask.len() && out.len() < selected_rows {
+            let chunk_len = (mask.len() - pos).min(UNFILTERED_CHUNK_ROWS);
+            let chunk_mask = mask.slice(pos, chunk_len);
+            let set_bits = chunk_mask.count_set_bits();
+            if set_bits == 0 {
+                let skipped = col_reader.skip_records(chunk_len)?;
+                if skipped != chunk_len {
+                    return Err(general_err!(
+                        "Expected to skip {chunk_len} rows, skipped {skipped}"
+                    ));
+                }
+            } else {
+                chunk_out.truncate(0);
+                let read = self.read_selected_rows(col_reader, chunk_len, &mut chunk_out)?;
+                if read != chunk_len {
+                    return Err(general_err!(
+                        "Expected to read {chunk_len} rows, read {read}"
+                    ));
+                }
+                let chunk_slice = chunk_out.as_slice();
+                if set_bits == chunk_len {
+                    out.append_packed_range(0..chunk_len, chunk_slice);
+                } else {
+                    for (start, end) in chunk_mask.set_slices() {
+                        out.append_packed_range(start..end, chunk_slice);
                     }
                 }
-                if push_filter(
-                    BooleanArray::new(out.finish(), None),
-                    limit,
-                    &mut processed_rows,
-                    &mut matched_rows,
-                    &mut filters,
-                ) {
-                    break;
+            }
+            pos += chunk_len;
+        }
+        Ok(())
+    }
+
+    fn eval_selectors(
+        &mut self,
+        col_reader: &mut FilterColumnReader,
+        sel: &RowSelection,
+        selected_rows: usize,
+        out: &mut BooleanBufferBuilder,
+    ) -> Result<()> {
+        for &selector in sel.iter() {
+            if out.len() == selected_rows {
+                break;
+            }
+            if selector.row_count == 0 {
+                continue;
+            }
+            if selector.skip {
+                let skipped = col_reader.skip_records(selector.row_count)?;
+                if skipped != selector.row_count {
+                    return Err(general_err!(
+                        "Expected to skip {} rows, skipped {skipped}",
+                        selector.row_count
+                    ));
+                }
+            } else {
+                let read = self.read_selected_rows(col_reader, selector.row_count, out)?;
+                if read != selector.row_count {
+                    return Err(general_err!(
+                        "Expected to read {} rows, read {read}",
+                        selector.row_count
+                    ));
                 }
             }
         }
+        Ok(())
     }
 
-    Ok((filters, processed_rows))
-}
-
-fn apply_selector(
-    selector: RowSelector,
-    col_reader: &mut GenericColumnReader<
-        RepetitionLevelDecoderImpl,
-        DefinitionLevelBufferDecoder,
-        FilterValueDecoder,
-    >,
-    def_buf: Option<&mut DefinitionLevelBuffer>,
-    non_null_out: &mut BooleanBufferBuilder,
-    null_matches: bool,
-    out: &mut BooleanBufferBuilder,
-) -> Result<()> {
-    if selector.row_count == 0 {
-        return Ok(());
-    }
-    if selector.skip {
-        let skipped = col_reader.skip_records(selector.row_count)?;
-        if skipped != selector.row_count {
-            return Err(general_err!(
-                "Expected to skip {} rows, skipped {skipped}",
-                selector.row_count
-            ));
-        }
-        return Ok(());
-    }
-    let read = read_selected_rows(
-        col_reader,
-        selector.row_count,
-        def_buf,
-        non_null_out,
-        null_matches,
-        out,
-    )?;
-    if read != selector.row_count {
-        return Err(general_err!(
-            "Expected to read {} rows, read {read}",
-            selector.row_count
-        ));
-    }
-    Ok(())
-}
-
-fn read_selected_rows(
-    col_reader: &mut GenericColumnReader<
-        RepetitionLevelDecoderImpl,
-        DefinitionLevelBufferDecoder,
-        FilterValueDecoder,
-    >,
-    row_count: usize,
-    def_buf: Option<&mut DefinitionLevelBuffer>,
-    non_null_out: &mut BooleanBufferBuilder,
-    null_matches: bool,
-    out: &mut BooleanBufferBuilder,
-) -> Result<usize> {
-    match def_buf {
-        None => {
+    fn read_selected_rows(
+        &mut self,
+        col_reader: &mut FilterColumnReader,
+        row_count: usize,
+        out: &mut BooleanBufferBuilder,
+    ) -> Result<usize> {
+        let Some(def_buf) = self.def_buf.as_mut() else {
             let (records, _, _) = col_reader.read_records(row_count, None, None, out)?;
-            Ok(records)
-        }
-        Some(def_buf) => {
-            non_null_out.truncate(0);
-            let (records, non_nulls, _) =
-                col_reader.read_records(row_count, Some(def_buf), None, non_null_out)?;
-            let bitmask = def_buf.consume_bitmask();
-            let _ = def_buf.consume_levels();
-            if records == 0 {
-                return Ok(0);
-            }
-            if non_nulls == 0 {
-                out.append_n(records, null_matches);
-                return Ok(records);
-            }
-            if non_nulls == records || bitmask.is_none() {
-                out.append_packed_range(0..records, non_null_out.as_slice());
-                return Ok(records);
-            }
-            let valid = BooleanBuffer::new(bitmask.unwrap(), 0, records);
-            let non_null_slice = non_null_out.as_slice();
-            let mut prev_end = 0usize;
-            let mut value_idx = 0usize;
-            for (start, end) in valid.set_slices() {
-                if start > prev_end {
-                    out.append_n(start - prev_end, null_matches);
-                }
-                let run_len = end - start;
-                out.append_packed_range(value_idx..value_idx + run_len, non_null_slice);
-                value_idx += run_len;
-                prev_end = end;
-            }
-            if prev_end < records {
-                out.append_n(records - prev_end, null_matches);
-            }
-            Ok(records)
-        }
-    }
-}
+            return Ok(records);
+        };
 
-fn push_filter(
-    filter: BooleanArray,
-    limit: Option<usize>,
-    processed_rows: &mut usize,
-    matched_rows: &mut usize,
-    filters: &mut Vec<BooleanArray>,
-) -> bool {
-    *processed_rows += filter.len();
-    match limit {
-        Some(lim) if lim - *matched_rows <= filter.len() => {
-            let truncated = filter.take_n_true(lim - *matched_rows);
-            *matched_rows += truncated.true_count();
-            filters.push(truncated);
-            *matched_rows >= lim
+        self.non_null_out.truncate(0);
+        let (records, non_nulls, _) =
+            col_reader.read_records(row_count, Some(def_buf), None, &mut self.non_null_out)?;
+        let bitmask = def_buf.consume_bitmask();
+        let _ = def_buf.consume_levels();
+        if records == 0 {
+            return Ok(0);
         }
-        _ => {
-            *matched_rows += filter.true_count();
-            filters.push(filter);
-            false
+        if non_nulls == 0 {
+            out.append_n(records, self.null_matches);
+            return Ok(records);
+        }
+        if non_nulls == records || bitmask.is_none() {
+            out.append_packed_range(0..records, self.non_null_out.as_slice());
+            return Ok(records);
+        }
+
+        let valid = BooleanBuffer::new(bitmask.unwrap(), 0, records);
+        let non_null_slice = self.non_null_out.as_slice();
+        let mut prev_end = 0usize;
+        let mut value_idx = 0usize;
+        for (start, end) in valid.set_slices() {
+            if start > prev_end {
+                out.append_n(start - prev_end, self.null_matches);
+            }
+            let run_len = end - start;
+            out.append_packed_range(value_idx..value_idx + run_len, non_null_slice);
+            value_idx += run_len;
+            prev_end = end;
+        }
+        if prev_end < records {
+            out.append_n(records - prev_end, self.null_matches);
+        }
+        Ok(records)
+    }
+
+    fn push_filter(&mut self, filter: BooleanArray) -> bool {
+        self.processed_rows += filter.len();
+        match self.limit {
+            Some(lim) if lim - self.matched_rows <= filter.len() => {
+                let truncated = filter.take_n_true(lim - self.matched_rows);
+                self.matched_rows += truncated.true_count();
+                self.filters.push(truncated);
+                self.matched_rows >= lim
+            }
+            _ => {
+                self.matched_rows += filter.true_count();
+                self.filters.push(filter);
+                false
+            }
         }
     }
 }
@@ -1074,12 +1061,11 @@ fn pack_matches(indices: &[u32], out: &mut BooleanBufferBuilder, mut f: impl FnM
 fn eval_rle_into(
     rle: &mut RleDecoder,
     count: usize,
-    scratch: &mut [u32; 1024],
     dict_len: u32,
     dict_match: &DictMatch,
     out: &mut BooleanBufferBuilder,
 ) -> Result<()> {
-    let visited = rle.visit_runs(count, scratch, |run| match run {
+    let visited = rle.visit_runs(count, |run| match run {
         RleRun::Rle(idx, run_len) => {
             if idx >= dict_len {
                 return Err(general_err!(
@@ -1122,7 +1108,7 @@ mod tests {
     use crate::arrow::ArrowWriter;
     use crate::arrow::arrow_reader::{
         ArrowPredicate, ArrowPredicateFn, ArrowReaderMetadata, ArrowReaderOptions,
-        ParquetRecordBatchReaderBuilder, RowFilter, RowSelectionPolicy,
+        ParquetRecordBatchReaderBuilder, RowFilter, RowSelectionPolicy, RowSelector,
     };
     use crate::arrow::push_decoder::ParquetPushDecoderBuilder;
     use crate::file::metadata::PageIndexPolicy;

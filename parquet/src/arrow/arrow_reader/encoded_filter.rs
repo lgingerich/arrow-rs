@@ -21,7 +21,7 @@ use half::f16;
 
 use crate::arrow::ProjectionMask;
 use crate::arrow::array_reader::RowGroups;
-use crate::arrow::arrow_reader::{CompareOp, PushdownExpr, RowSelection, RowSelector};
+use crate::arrow::arrow_reader::{CompareOp, MaskRunIter, PushdownExpr, RowSelection, RowSelector};
 use crate::arrow::record_reader::definition_levels::{
     DefinitionLevelBuffer, DefinitionLevelBufferDecoder,
 };
@@ -584,41 +584,78 @@ pub(crate) fn evaluate_encoded_predicate(
             }
 
             if let Some(meta) = page_reader.peek_next_page()? {
-                if meta.is_dict && page_reader.supports_deferred_dictionary() {
-                    page_reader.skip_next_page()?;
-                    continue;
-                }
-                if !meta.is_dict
-                    && let Some(page_rows) = meta.num_rows.or(meta.num_levels)
-                    && let Some(rem) = remaining_selection.as_mut()
-                {
-                    let page_sel = rem.split_off(page_rows);
-                    if !page_sel.selects_any() {
+                if meta.is_dict {
+                    // Only defer the dictionary when a prior selection might skip the entire chunk.
+                    if remaining_selection.is_some() && page_reader.supports_deferred_dictionary() {
                         page_reader.skip_next_page()?;
                         continue;
                     }
-                    let Some(page) = page_reader.get_next_page()? else {
-                        break;
-                    };
-                    let filter = eval_page_with_dict(
-                        &col_desc,
-                        page,
-                        &mut page_reader,
-                        &mut current_dict,
-                        expr,
-                        null_matches,
-                        Some(page_sel),
-                    )?;
-                    if push_filter(
-                        filter,
-                        limit,
-                        &mut processed_rows,
-                        &mut matched_rows,
-                        &mut filters,
-                    ) {
-                        break 'chunks;
+                } else if let Some(page_rows) = meta.num_rows.or(meta.num_levels) {
+                    let chunk_const = current_dict.as_ref().and_then(|(m, _)| {
+                        if matches!(m, DictMatch::None) && !null_matches {
+                            Some(false)
+                        } else if matches!(m, DictMatch::All)
+                            && (null_matches || col_desc.max_def_level() == 0)
+                        {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(val) = chunk_const {
+                        let selected = match remaining_selection.as_mut() {
+                            Some(rem) => rem.split_off(page_rows).row_count(),
+                            None => page_rows,
+                        };
+                        page_reader.skip_next_page()?;
+                        if selected > 0 {
+                            let buf = if val {
+                                BooleanBuffer::new_set(selected)
+                            } else {
+                                BooleanBuffer::new_unset(selected)
+                            };
+                            if push_filter(
+                                BooleanArray::new(buf, None),
+                                limit,
+                                &mut processed_rows,
+                                &mut matched_rows,
+                                &mut filters,
+                            ) {
+                                break 'chunks;
+                            }
+                        }
+                        continue;
                     }
-                    continue;
+
+                    if let Some(rem) = remaining_selection.as_mut() {
+                        let page_sel = rem.split_off(page_rows);
+                        if !page_sel.selects_any() {
+                            page_reader.skip_next_page()?;
+                            continue;
+                        }
+                        let Some(page) = page_reader.get_next_page()? else {
+                            break;
+                        };
+                        let filter = eval_page_with_dict(
+                            &col_desc,
+                            page,
+                            &mut page_reader,
+                            &mut current_dict,
+                            expr,
+                            null_matches,
+                            Some(page_sel),
+                        )?;
+                        if push_filter(
+                            filter,
+                            limit,
+                            &mut processed_rows,
+                            &mut matched_rows,
+                            &mut filters,
+                        ) {
+                            break 'chunks;
+                        }
+                        continue;
+                    }
                 }
             }
 
@@ -807,16 +844,23 @@ fn evaluate_dict_data_page(
 
     let need_rle = !matches!(dict_match, DictMatch::All);
     let mut rle_decoder: Option<RleDecoder> = None;
-
+    let mut rle_scratch = [0u32; 1024];
+    let mut def_buf = def_decoder
+        .is_some()
+        .then(|| DefinitionLevelBuffer::new(col_desc, max_def_level == 1));
+    let mut non_null_out = BooleanBufferBuilder::new(0);
     let mut out = BooleanBufferBuilder::new(selected_rows);
-    let selectors: Vec<RowSelector> = match page_selection {
-        Some(sel) => sel.iter().copied().collect(),
-        None => vec![RowSelector::select(page_rows)],
-    };
 
-    for selector in selectors {
+    let eval_selector = |selector: RowSelector,
+                         def_decoder: &mut Option<DefinitionLevelBufferDecoder>,
+                         def_buf: &mut Option<DefinitionLevelBuffer>,
+                         rle_decoder: &mut Option<RleDecoder>,
+                         rle_scratch: &mut [u32; 1024],
+                         non_null_out: &mut BooleanBufferBuilder,
+                         out: &mut BooleanBufferBuilder|
+     -> Result<()> {
         if selector.row_count == 0 {
-            continue;
+            return Ok(());
         }
         if selector.skip {
             let non_nulls = match def_decoder.as_mut() {
@@ -833,58 +877,123 @@ fn evaluate_dict_data_page(
                 None => selector.row_count,
             };
             if need_rle && non_nulls > 0 {
-                let rle = get_or_init_rle(&mut rle_decoder, &value_data)?;
+                let rle = get_or_init_rle(rle_decoder, &value_data)?;
                 if rle.skip(non_nulls)? != non_nulls {
                     return Err(general_err!("Truncated dictionary indices while skipping"));
                 }
             }
-            continue;
+            return Ok(());
         }
 
         match def_decoder.as_mut() {
             None => {
-                let rle = get_or_init_rle(&mut rle_decoder, &value_data)?;
-                eval_rle_into(rle, selector.row_count, dict_len, dict_match, &mut out)?;
+                let rle = get_or_init_rle(rle_decoder, &value_data)?;
+                eval_rle_into(
+                    rle,
+                    selector.row_count,
+                    rle_scratch,
+                    dict_len,
+                    dict_match,
+                    out,
+                )
             }
             Some(dec) => {
-                let mut def_buf = DefinitionLevelBuffer::new(col_desc, max_def_level == 1);
-                let (non_nulls, levels) = dec.read_def_levels(&mut def_buf, selector.row_count)?;
+                let def_buf = def_buf.as_mut().unwrap();
+                let (non_nulls, levels) = dec.read_def_levels(def_buf, selector.row_count)?;
                 if levels != selector.row_count {
                     return Err(general_err!(
                         "Expected to read {} definition levels, read {levels}",
                         selector.row_count
                     ));
                 }
-                match (need_rle, def_buf.consume_bitmask()) {
-                    (false, None) => out.append_n(selector.row_count, true),
+                let bitmask = def_buf.consume_bitmask();
+                // Drain nested def levels if Full mode is active so buffer stays bounded.
+                let _ = def_buf.consume_levels();
+                match (need_rle, bitmask) {
+                    (false, None) => {
+                        out.append_n(selector.row_count, true);
+                        Ok(())
+                    }
                     (false, Some(mask)) => {
                         out.append_buffer(&BooleanBuffer::new(mask, 0, selector.row_count));
+                        Ok(())
                     }
                     (true, None) => {
-                        let rle = get_or_init_rle(&mut rle_decoder, &value_data)?;
-                        eval_rle_into(rle, non_nulls, dict_len, dict_match, &mut out)?;
+                        let rle = get_or_init_rle(rle_decoder, &value_data)?;
+                        eval_rle_into(rle, non_nulls, rle_scratch, dict_len, dict_match, out)
                     }
                     (true, Some(mask)) => {
                         let valid = BooleanBuffer::new(mask, 0, selector.row_count);
                         if non_nulls == 0 {
                             out.append_n(selector.row_count, null_matches);
-                        } else {
-                            let rle = get_or_init_rle(&mut rle_decoder, &value_data)?;
-                            let mut non_null_out = BooleanBufferBuilder::new(non_nulls);
-                            eval_rle_into(rle, non_nulls, dict_len, dict_match, &mut non_null_out)?;
-                            let non_null_bits = non_null_out.finish();
-                            let mut value_idx = 0usize;
-                            for is_valid in &valid {
-                                if is_valid {
-                                    out.append(non_null_bits.value(value_idx));
-                                    value_idx += 1;
-                                } else {
-                                    out.append(null_matches);
-                                }
-                            }
+                            return Ok(());
                         }
+                        let rle = get_or_init_rle(rle_decoder, &value_data)?;
+                        non_null_out.truncate(0);
+                        eval_rle_into(
+                            rle,
+                            non_nulls,
+                            rle_scratch,
+                            dict_len,
+                            dict_match,
+                            non_null_out,
+                        )?;
+                        let non_null_bits = non_null_out.finish_cloned();
+                        let mut prev_end = 0usize;
+                        let mut value_idx = 0usize;
+                        for (start, end) in valid.set_slices() {
+                            if start > prev_end {
+                                out.append_n(start - prev_end, null_matches);
+                            }
+                            let run_len = end - start;
+                            out.append_buffer(&non_null_bits.slice(value_idx, run_len));
+                            value_idx += run_len;
+                            prev_end = end;
+                        }
+                        if prev_end < selector.row_count {
+                            out.append_n(selector.row_count - prev_end, null_matches);
+                        }
+                        Ok(())
                     }
                 }
+            }
+        }
+    };
+
+    match page_selection.as_ref() {
+        None => eval_selector(
+            RowSelector::select(page_rows),
+            &mut def_decoder,
+            &mut def_buf,
+            &mut rle_decoder,
+            &mut rle_scratch,
+            &mut non_null_out,
+            &mut out,
+        )?,
+        Some(sel) if sel.as_mask().is_some() => {
+            for selector in MaskRunIter::new(sel.as_mask().unwrap()) {
+                eval_selector(
+                    selector,
+                    &mut def_decoder,
+                    &mut def_buf,
+                    &mut rle_decoder,
+                    &mut rle_scratch,
+                    &mut non_null_out,
+                    &mut out,
+                )?;
+            }
+        }
+        Some(sel) => {
+            for &selector in sel.iter() {
+                eval_selector(
+                    selector,
+                    &mut def_decoder,
+                    &mut def_buf,
+                    &mut rle_decoder,
+                    &mut rle_scratch,
+                    &mut non_null_out,
+                    &mut out,
+                )?;
             }
         }
     }
@@ -933,11 +1042,12 @@ fn pack_matches(indices: &[u32], out: &mut BooleanBufferBuilder, mut f: impl FnM
 fn eval_rle_into(
     rle: &mut RleDecoder,
     count: usize,
+    scratch: &mut [u32; 1024],
     dict_len: u32,
     dict_match: &DictMatch,
     out: &mut BooleanBufferBuilder,
 ) -> Result<()> {
-    let visited = rle.visit_runs(count, |run| match run {
+    let visited = rle.visit_runs(count, scratch, |run| match run {
         RleRun::Rle(idx, run_len) => {
             if idx >= dict_len {
                 return Err(general_err!(

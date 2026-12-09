@@ -611,14 +611,18 @@ impl RleDecoder {
     /// Visits up to `num_values` decoded `u32` values in run-level chunks.
     ///
     /// RLE runs are yielded without expansion; bit-packed runs are unpacked into
-    /// a stack scratch buffer. Returns the total number of values visited.
+    /// the caller-provided `scratch` buffer. Returns the total number of values visited.
     #[cfg(feature = "arrow")]
-    pub(crate) fn visit_runs<F>(&mut self, num_values: usize, mut on_run: F) -> Result<usize>
+    pub(crate) fn visit_runs<F>(
+        &mut self,
+        num_values: usize,
+        scratch: &mut [u32; 1024],
+        mut on_run: F,
+    ) -> Result<usize>
     where
         F: FnMut(RleRun<'_>) -> Result<()>,
     {
         debug_assert!(self.bit_width <= MAX_RLE_DICTIONARY_BIT_WIDTH);
-        let mut scratch = [0u32; 1024];
         let mut visited = 0;
         while visited < num_values {
             if self.rle_left > 0 {

@@ -1772,4 +1772,75 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn dict_pushdown_single_value_dict_and_sparse_offset_index() {
+        // Single-entry dictionary (DictMatch::All) with nulls must still exclude NULLs.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("only", DataType::Utf8, true),
+        ]));
+        let n = 400usize;
+        let only_vals: Vec<Option<&str>> = (0..n)
+            .map(|i| if i % 3 == 0 { None } else { Some("sole") })
+            .collect();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from((0..n as i32).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(only_vals.clone())),
+            ],
+        )
+        .unwrap();
+
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(true)
+            .set_data_page_row_count_limit(50)
+            .build();
+        let data = write_parquet(&batch, props);
+
+        // Load with OffsetIndex enabled so push_decoder uses ColumnChunkData::Sparse
+        // and omits middle pages completely when prior_selection skips them.
+        let options = crate::arrow::arrow_reader::ArrowReaderOptions::new()
+            .with_page_index_policy(crate::file::metadata::PageIndexPolicy::Required);
+        let meta = crate::arrow::arrow_reader::ArrowReaderMetadata::load(&data, options).unwrap();
+        let mask = ProjectionMask::leaves(meta.parquet_schema(), [1]);
+
+        let prior = RowSelection::from(vec![
+            RowSelector::select(40),
+            RowSelector::skip(260),
+            RowSelector::select(100),
+        ]);
+        let expected: Vec<_> = (0..n)
+            .filter(|&i| !(40..300).contains(&i))
+            .filter(|&i| only_vals[i] == Some("sole"))
+            .map(|i| Some(i as i32))
+            .collect();
+
+        let mut dec = ParquetPushDecoderBuilder::new_with_metadata(meta)
+            .with_batch_size(64)
+            .with_row_selection(prior)
+            .with_row_filter(RowFilter::new(vec![panic_on_eval(mask, eq_str("sole"))]))
+            .build()
+            .unwrap();
+        let mut out = Vec::new();
+        loop {
+            match dec.try_decode().unwrap() {
+                DecodeResult::NeedsData(ranges) => {
+                    let bufs = ranges
+                        .iter()
+                        .map(|r| data.slice(r.start as usize..r.end as usize))
+                        .collect();
+                    dec.push_ranges(ranges, bufs).unwrap();
+                }
+                DecodeResult::Data(b) => out.push(b),
+                DecodeResult::Finished => break,
+            }
+        }
+        let actual: Vec<_> = out
+            .iter()
+            .flat_map(|b| b.column(0).as_primitive::<Int32Type>().iter())
+            .collect();
+        assert_eq!(actual, expected);
+    }
 }

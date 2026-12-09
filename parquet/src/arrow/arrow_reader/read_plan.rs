@@ -215,11 +215,13 @@ impl ReadPlanBuilder {
         limit: Option<usize>,
         total_rows: usize,
     ) -> Result<Self> {
+        let strategy = self.resolve_selection_strategy();
         let collector = evaluate_encoded_predicate(
             row_groups,
             predicate,
             self.selection.as_ref(),
-            self.loaded_row_ranges.as_deref(),
+            strategy,
+            self.loaded_row_ranges.as_ref(),
             limit,
         )?;
         Ok(collector.apply(self, total_rows))

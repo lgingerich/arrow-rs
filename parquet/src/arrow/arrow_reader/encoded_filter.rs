@@ -20,11 +20,15 @@ use arrow_schema::{DataType as ArrowType, TimeUnit};
 use bytes::Bytes;
 use half::f16;
 
+use std::sync::Arc;
+
 use crate::arrow::ProjectionMask;
 use crate::arrow::array_reader::RowGroups;
 use crate::arrow::arrow_reader::read_plan::FilterCollector;
-use crate::arrow::arrow_reader::selection::LoadedRowRanges;
-use crate::arrow::arrow_reader::{ArrowPredicate, CompareOp, PushdownExpr, RowSelection};
+use crate::arrow::arrow_reader::selection::{LoadedRowRanges, MaskCursor, RowSelectionStrategy};
+use crate::arrow::arrow_reader::{
+    ArrowPredicate, CompareOp, PushdownExpr, RowSelection, RowSelectionCursor,
+};
 use crate::arrow::record_reader::definition_levels::{
     DefinitionLevelBuffer, DefinitionLevelBufferDecoder,
 };
@@ -781,7 +785,8 @@ pub(crate) fn evaluate_encoded_predicate(
     row_groups: &dyn RowGroups,
     predicate: &BoundPredicate,
     prior_selection: Option<&RowSelection>,
-    loaded_row_ranges: Option<&LoadedRowRanges>,
+    strategy: RowSelectionStrategy,
+    loaded_row_ranges: Option<&Arc<LoadedRowRanges>>,
     limit: Option<usize>,
 ) -> Result<FilterCollector> {
     let col_desc = row_groups
@@ -793,6 +798,7 @@ pub(crate) fn evaluate_encoded_predicate(
         row_groups,
         predicate.leaf_idx,
         prior_selection,
+        strategy,
         loaded_row_ranges,
     )
 }
@@ -826,7 +832,8 @@ impl<'a> EncodedFilterEvaluator<'a> {
         row_groups: &dyn RowGroups,
         leaf_idx: usize,
         prior_selection: Option<&RowSelection>,
-        loaded_row_ranges: Option<&LoadedRowRanges>,
+        strategy: RowSelectionStrategy,
+        loaded_row_ranges: Option<&Arc<LoadedRowRanges>>,
     ) -> Result<FilterCollector> {
         let mut remaining_selection = prior_selection.cloned();
         let rg_metas: Vec<_> = row_groups.row_groups().collect();
@@ -867,7 +874,13 @@ impl<'a> EncodedFilterEvaluator<'a> {
                 None,
             );
 
-            if self.eval_row_group(&mut col_reader, rg_rows, rg_sel, loaded_row_ranges)? {
+            if self.eval_row_group(
+                &mut col_reader,
+                rg_rows,
+                rg_sel,
+                strategy,
+                loaded_row_ranges,
+            )? {
                 break;
             }
         }
@@ -881,7 +894,8 @@ impl<'a> EncodedFilterEvaluator<'a> {
         col_reader: &mut FilterColumnReader,
         rg_rows: usize,
         rg_sel: Option<RowSelection>,
-        loaded_row_ranges: Option<&LoadedRowRanges>,
+        strategy: RowSelectionStrategy,
+        loaded_row_ranges: Option<&Arc<LoadedRowRanges>>,
     ) -> Result<bool> {
         // O(1) whole-row-group skip when the dictionary match is constant (None or All).
         col_reader.read_dictionary_if_next()?;
@@ -903,16 +917,24 @@ impl<'a> EncodedFilterEvaluator<'a> {
 
         match rg_sel {
             None => self.eval_unfiltered(col_reader, rg_rows),
-            Some(sel) => {
-                let selected_rows = sel.row_count();
-                let mut out = BooleanBufferBuilder::new(selected_rows);
-                if let Some(mask) = sel.as_mask() {
-                    self.eval_mask(col_reader, mask, selected_rows, loaded_row_ranges, &mut out)?;
-                } else {
-                    self.eval_selectors(col_reader, &sel, selected_rows, &mut out)?;
+            Some(sel) => match strategy {
+                RowSelectionStrategy::Mask => {
+                    let mask = sel.trim().into_boolean_buffer();
+                    let RowSelectionCursor::Mask(cursor) = RowSelectionCursor::new_mask_from_buffer(
+                        mask.clone(),
+                        loaded_row_ranges.cloned(),
+                    ) else {
+                        unreachable!()
+                    };
+                    self.eval_mask(col_reader, cursor, &mask)
                 }
-                Ok(self.collector.push(BooleanArray::new(out.finish(), None)))
-            }
+                RowSelectionStrategy::Selectors => {
+                    let selected_rows = sel.row_count();
+                    let mut out = BooleanBufferBuilder::new(selected_rows);
+                    self.eval_selectors(col_reader, &sel, selected_rows, &mut out)?;
+                    Ok(self.collector.push(BooleanArray::new(out.finish(), None)))
+                }
+            },
         }
     }
 
@@ -940,67 +962,47 @@ impl<'a> EncodedFilterEvaluator<'a> {
     fn eval_mask(
         &mut self,
         col_reader: &mut FilterColumnReader,
+        mut cursor: MaskCursor,
         mask: &BooleanBuffer,
-        selected_rows: usize,
-        loaded_row_ranges: Option<&LoadedRowRanges>,
-        out: &mut BooleanBufferBuilder,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut chunk_out = BooleanBufferBuilder::new(UNFILTERED_CHUNK_ROWS);
-        let full_range = 0..mask.len();
-        let ranges = loaded_row_ranges.map_or_else(
-            || std::slice::from_ref(&full_range),
-            LoadedRowRanges::ranges,
-        );
-        let mut pos = 0usize;
-
-        for range in ranges {
-            if out.len() >= selected_rows {
-                break;
-            }
-            let range_start = range.start.min(mask.len());
-            let range_end = range.end.min(mask.len());
-            if range_start > pos {
-                let gap = range_start - pos;
-                let skipped = col_reader.skip_records(gap)?;
-                if skipped != gap {
+        while !cursor.is_empty() {
+            let chunk = cursor.next_chunk(UNFILTERED_CHUNK_ROWS)?;
+            if chunk.initial_skip > 0 {
+                let skipped = col_reader.skip_records(chunk.initial_skip)?;
+                if skipped != chunk.initial_skip {
                     return Err(general_err!(
-                        "Expected to skip {gap} rows, skipped {skipped}"
+                        "Expected to skip {} rows, skipped {skipped}",
+                        chunk.initial_skip
                     ));
                 }
-                pos = range_start;
             }
-            while pos < range_end && out.len() < selected_rows {
-                let chunk_len = (range_end - pos).min(UNFILTERED_CHUNK_ROWS);
-                let chunk_mask = mask.slice(pos, chunk_len);
-                let set_bits = chunk_mask.count_set_bits();
-                if set_bits == 0 {
-                    let skipped = col_reader.skip_records(chunk_len)?;
-                    if skipped != chunk_len {
-                        return Err(general_err!(
-                            "Expected to skip {chunk_len} rows, skipped {skipped}"
-                        ));
-                    }
-                } else {
-                    chunk_out.truncate(0);
-                    let read = self.read_selected_rows(col_reader, chunk_len, &mut chunk_out)?;
-                    if read != chunk_len {
-                        return Err(general_err!(
-                            "Expected to read {chunk_len} rows, read {read}"
-                        ));
-                    }
-                    let chunk_slice = chunk_out.as_slice();
-                    if set_bits == chunk_len {
-                        out.append_packed_range(0..chunk_len, chunk_slice);
-                    } else {
-                        for (start, end) in chunk_mask.set_slices() {
-                            out.append_packed_range(start..end, chunk_slice);
-                        }
-                    }
+            if chunk.chunk_rows == 0 {
+                continue;
+            }
+            chunk_out.truncate(0);
+            let read = self.read_selected_rows(col_reader, chunk.chunk_rows, &mut chunk_out)?;
+            if read != chunk.chunk_rows {
+                return Err(general_err!(
+                    "Expected to read {} rows, read {read}",
+                    chunk.chunk_rows
+                ));
+            }
+            let chunk_slice = chunk_out.as_slice();
+            let mut out = BooleanBufferBuilder::new(chunk.selected_rows);
+            if chunk.selected_rows == chunk.chunk_rows {
+                out.append_packed_range(0..chunk.chunk_rows, chunk_slice);
+            } else {
+                let chunk_mask = mask.slice(chunk.mask_start, chunk.chunk_rows);
+                for (start, end) in chunk_mask.set_slices() {
+                    out.append_packed_range(start..end, chunk_slice);
                 }
-                pos += chunk_len;
+            }
+            if self.collector.push(BooleanArray::new(out.finish(), None)) {
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn eval_selectors(
@@ -1034,6 +1036,12 @@ impl<'a> EncodedFilterEvaluator<'a> {
                     ));
                 }
             }
+        }
+        if out.len() != selected_rows {
+            return Err(general_err!(
+                "Internal Error: evaluated {} selected rows, expected {selected_rows}",
+                out.len()
+            ));
         }
         Ok(())
     }
@@ -1739,33 +1747,39 @@ mod tests {
         let expected = ids_where(n, |i| prior_bits[i] && tags[i] == "b");
 
         let proj = ProjectionMask::leaves(meta.parquet_schema(), [1]);
-        let filter = RowFilter::new(vec![panic_on_eval(proj, eq_str("b"))]);
-        let mut dec = ParquetPushDecoderBuilder::new_with_metadata(meta)
-            .with_batch_size(64)
-            .with_row_selection(prior)
-            .with_row_filter(filter)
-            .with_row_selection_policy(RowSelectionPolicy::Mask)
-            .build()
-            .unwrap();
-        let mut out = Vec::new();
-        loop {
-            match dec.try_decode().unwrap() {
-                DecodeResult::NeedsData(ranges) => {
-                    let bufs = ranges
-                        .iter()
-                        .map(|r| data.slice(r.start as usize..r.end as usize))
-                        .collect();
-                    dec.push_ranges(ranges, bufs).unwrap();
+        for policy in [
+            RowSelectionPolicy::Mask,
+            RowSelectionPolicy::Selectors,
+            RowSelectionPolicy::Auto { threshold: 32 },
+        ] {
+            let filter = RowFilter::new(vec![panic_on_eval(proj.clone(), eq_str("b"))]);
+            let mut dec = ParquetPushDecoderBuilder::new_with_metadata(meta.clone())
+                .with_batch_size(64)
+                .with_row_selection(prior.clone())
+                .with_row_filter(filter)
+                .with_row_selection_policy(policy)
+                .build()
+                .unwrap();
+            let mut out = Vec::new();
+            loop {
+                match dec.try_decode().unwrap() {
+                    DecodeResult::NeedsData(ranges) => {
+                        let bufs = ranges
+                            .iter()
+                            .map(|r| data.slice(r.start as usize..r.end as usize))
+                            .collect();
+                        dec.push_ranges(ranges, bufs).unwrap();
+                    }
+                    DecodeResult::Data(batch) => out.push(batch),
+                    DecodeResult::Finished => break,
                 }
-                DecodeResult::Data(batch) => out.push(batch),
-                DecodeResult::Finished => break,
             }
+            let actual: Vec<Option<i32>> = out
+                .iter()
+                .flat_map(|b| b.column(0).as_primitive::<Int32Type>().iter())
+                .collect();
+            assert_eq!(actual, expected, "policy={policy:?}");
         }
-        let actual: Vec<Option<i32>> = out
-            .iter()
-            .flat_map(|b| b.column(0).as_primitive::<Int32Type>().iter())
-            .collect();
-        assert_eq!(actual, expected);
     }
 
     #[test]

@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! Evaluation of [`PushdownExpr`] directly on dictionary-encoded Parquet pages.
+//! Evaluation of [`PushdownExpr`] directly on encoded Parquet pages via
+//! [`GenericColumnReader`] and [`FilterValueDecoder`].
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
@@ -21,19 +22,21 @@ use half::f16;
 
 use crate::arrow::ProjectionMask;
 use crate::arrow::array_reader::RowGroups;
-use crate::arrow::arrow_reader::{CompareOp, MaskRunIter, PushdownExpr, RowSelection, RowSelector};
+use crate::arrow::arrow_reader::{CompareOp, PushdownExpr, RowSelection, RowSelector};
 use crate::arrow::record_reader::definition_levels::{
     DefinitionLevelBuffer, DefinitionLevelBufferDecoder,
 };
 use crate::arrow::schema::{ParquetField, ParquetFieldType, parquet_to_arrow_field};
-use crate::basic::{Encoding, PageType, Type as PhysicalType};
-use crate::column::page::{Page, PageReader};
-use crate::column::reader::decoder::{ColumnLevelDecoder, DefinitionLevelDecoder};
-use crate::column::reader::parse_v1_level;
+use crate::basic::{Encoding, EncodingMask, PageType, Type as PhysicalType};
+use crate::column::reader::GenericColumnReader;
+use crate::column::reader::decoder::{ColumnValueDecoder, RepetitionLevelDecoderImpl};
 use crate::encodings::rle::{MAX_RLE_DICTIONARY_BIT_WIDTH, RleDecoder, RleRun};
 use crate::errors::{ParquetError, Result};
 use crate::file::metadata::ColumnChunkMetaData;
 use crate::schema::types::{ColumnDescPtr, ColumnDescriptor, SchemaDescriptor};
+
+/// Batch size used when scanning a row group without a prior [`RowSelection`].
+const UNFILTERED_CHUNK_ROWS: usize = 8_192;
 
 /// Returns the single top-level, non-repeated leaf column index if `projection`
 /// is eligible for encoded predicate pushdown.
@@ -69,6 +72,44 @@ pub(crate) fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool 
                 if !matches!(
                     stat.encoding,
                     Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
+                ) {
+                    return false;
+                }
+            }
+        }
+        return saw_data_page;
+    }
+    false
+}
+
+/// Returns `true` if every data page in `col_meta` uses an encoding supported
+/// natively by [`FilterValueDecoder`] (`RLE_DICTIONARY`, `PLAIN_DICTIONARY`, or `PLAIN`).
+pub(crate) fn is_supported_for_encoded_filter(col_meta: &ColumnChunkMetaData) -> bool {
+    if is_all_dictionary_encoded(col_meta) {
+        return true;
+    }
+    if let Some(mask) = col_meta.page_encoding_stats_mask() {
+        let supported = EncodingMask::new_from_encodings(
+            [
+                Encoding::PLAIN,
+                Encoding::PLAIN_DICTIONARY,
+                Encoding::RLE_DICTIONARY,
+            ]
+            .iter(),
+        );
+        let bits = mask.as_i32();
+        return bits != 0 && (bits & !supported.as_i32()) == 0;
+    }
+    if let Some(stats) = col_meta.page_encoding_stats() {
+        let mut saw_data_page = false;
+        for stat in stats {
+            if stat.count > 0
+                && matches!(stat.page_type, PageType::DATA_PAGE | PageType::DATA_PAGE_V2)
+            {
+                saw_data_page = true;
+                if !matches!(
+                    stat.encoding,
+                    Encoding::PLAIN | Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
                 ) {
                     return false;
                 }
@@ -161,8 +202,7 @@ impl BoundExpr {
 }
 
 /// Binds `expr` against `col_desc` and `arrow_type`, returning `None` if any
-/// sub-expression or scalar type is not supported for encoded pushdown (so the
-/// caller cleanly falls back to `ArrowPredicate::evaluate`).
+/// sub-expression or scalar type is not supported for encoded pushdown.
 pub(crate) fn bind_pushdown_expr(
     expr: &PushdownExpr,
     col_desc: &ColumnDescriptor,
@@ -171,19 +211,16 @@ pub(crate) fn bind_pushdown_expr(
     match expr {
         PushdownExpr::Compare { op, value } => {
             let (arr, _) = value.get();
-            let bound = bind_scalar(arr, col_desc, arrow_type)?;
             Some(BoundExpr::Compare {
                 op: *op,
-                value: bound,
+                value: bind_scalar(arr, col_desc, arrow_type)?,
             })
         }
-        PushdownExpr::And(children) => {
-            let bound: Option<Vec<BoundExpr>> = children
-                .iter()
-                .map(|c| bind_pushdown_expr(c, col_desc, arrow_type))
-                .collect();
-            bound.map(BoundExpr::And)
-        }
+        PushdownExpr::And(children) => children
+            .iter()
+            .map(|c| bind_pushdown_expr(c, col_desc, arrow_type))
+            .collect::<Option<Vec<_>>>()
+            .map(BoundExpr::And),
     }
 }
 
@@ -207,170 +244,136 @@ fn bind_scalar(
     arrow_type: &ArrowType,
 ) -> Option<BoundScalar> {
     let scalar_type = arr.data_type();
-    let compatible_type = scalar_type == arrow_type
+    let compatible = scalar_type == arrow_type
         || (is_utf8_type(scalar_type) && is_utf8_type(arrow_type))
         || (is_binary_type(scalar_type) && is_binary_type(arrow_type));
-    if !compatible_type {
+    if !compatible {
         return None;
     }
-    let supported = matches!(
-        (col_desc.physical_type(), scalar_type),
-        (PhysicalType::BOOLEAN, ArrowType::Boolean)
-            | (
-                PhysicalType::INT32,
-                ArrowType::Int8
-                    | ArrowType::Int16
-                    | ArrowType::Int32
-                    | ArrowType::UInt8
-                    | ArrowType::UInt16
-                    | ArrowType::UInt32
-                    | ArrowType::Date32
-                    | ArrowType::Time32(TimeUnit::Second | TimeUnit::Millisecond)
-                    | ArrowType::Decimal32(_, _)
-            )
-            | (
-                PhysicalType::INT64,
-                ArrowType::Int64
-                    | ArrowType::UInt64
-                    | ArrowType::Time64(TimeUnit::Microsecond | TimeUnit::Nanosecond)
-                    | ArrowType::Timestamp(_, _)
-                    | ArrowType::Duration(_)
-                    | ArrowType::Decimal64(_, _)
-            )
-            | (PhysicalType::FLOAT, ArrowType::Float32)
-            | (PhysicalType::DOUBLE, ArrowType::Float64)
-            | (
-                PhysicalType::BYTE_ARRAY,
-                ArrowType::Utf8
-                    | ArrowType::LargeUtf8
-                    | ArrowType::Utf8View
-                    | ArrowType::Binary
-                    | ArrowType::LargeBinary
-                    | ArrowType::BinaryView
-            )
-    ) || matches!(
-        (col_desc.physical_type(), scalar_type),
-        (PhysicalType::FIXED_LEN_BYTE_ARRAY, ArrowType::Float16) if col_desc.type_length() == 2
-    ) || matches!(
-        (col_desc.physical_type(), scalar_type),
-        (PhysicalType::FIXED_LEN_BYTE_ARRAY, ArrowType::FixedSizeBinary(len))
-            if *len > 0 && col_desc.type_length() == *len
-    );
-    if !supported {
-        return None;
-    }
-    if arr.is_null(0) {
-        return Some(BoundScalar::Null);
+
+    macro_rules! prim {
+        ($ty:ty, $variant:ident) => {
+            if arr.is_null(0) {
+                Some(BoundScalar::Null)
+            } else {
+                Some(BoundScalar::$variant(arr.as_primitive::<$ty>().value(0)))
+            }
+        };
+        ($ty:ty, $variant:ident, $cast:ty) => {
+            if arr.is_null(0) {
+                Some(BoundScalar::Null)
+            } else {
+                Some(BoundScalar::$variant(
+                    arr.as_primitive::<$ty>().value(0) as $cast
+                ))
+            }
+        };
     }
 
     match (col_desc.physical_type(), scalar_type) {
-        (PhysicalType::BOOLEAN, ArrowType::Boolean) => {
-            Some(BoundScalar::Boolean(arr.as_boolean().value(0)))
+        (PhysicalType::BOOLEAN, ArrowType::Boolean) => Some(if arr.is_null(0) {
+            BoundScalar::Null
+        } else {
+            BoundScalar::Boolean(arr.as_boolean().value(0))
+        }),
+        (PhysicalType::INT32, ArrowType::Int8) => prim!(Int8Type, Int32, i32),
+        (PhysicalType::INT32, ArrowType::Int16) => prim!(Int16Type, Int32, i32),
+        (PhysicalType::INT32, ArrowType::Int32) => prim!(Int32Type, Int32),
+        (PhysicalType::INT32, ArrowType::UInt8) => prim!(UInt8Type, Int32, i32),
+        (PhysicalType::INT32, ArrowType::UInt16) => prim!(UInt16Type, Int32, i32),
+        (PhysicalType::INT32, ArrowType::UInt32) => prim!(UInt32Type, Int32, i32),
+        (PhysicalType::INT32, ArrowType::Date32) => prim!(Date32Type, Int32),
+        (PhysicalType::INT32, ArrowType::Time32(TimeUnit::Second)) => {
+            prim!(Time32SecondType, Int32)
         }
-        (PhysicalType::INT32, ArrowType::Int8) => Some(BoundScalar::Int32(
-            arr.as_primitive::<Int8Type>().value(0) as i32,
-        )),
-        (PhysicalType::INT32, ArrowType::Int16) => Some(BoundScalar::Int32(
-            arr.as_primitive::<Int16Type>().value(0) as i32,
-        )),
-        (PhysicalType::INT32, ArrowType::Int32) => {
-            Some(BoundScalar::Int32(arr.as_primitive::<Int32Type>().value(0)))
+        (PhysicalType::INT32, ArrowType::Time32(TimeUnit::Millisecond)) => {
+            prim!(Time32MillisecondType, Int32)
         }
-        (PhysicalType::INT32, ArrowType::UInt8) => Some(BoundScalar::Int32(
-            arr.as_primitive::<UInt8Type>().value(0) as i32,
-        )),
-        (PhysicalType::INT32, ArrowType::UInt16) => Some(BoundScalar::Int32(
-            arr.as_primitive::<UInt16Type>().value(0) as i32,
-        )),
-        (PhysicalType::INT32, ArrowType::UInt32) => Some(BoundScalar::Int32(
-            arr.as_primitive::<UInt32Type>().value(0) as i32,
-        )),
-        (PhysicalType::INT32, ArrowType::Date32) => Some(BoundScalar::Int32(
-            arr.as_primitive::<Date32Type>().value(0),
-        )),
-        (PhysicalType::INT32, ArrowType::Time32(TimeUnit::Second)) => Some(BoundScalar::Int32(
-            arr.as_primitive::<Time32SecondType>().value(0),
-        )),
-        (PhysicalType::INT32, ArrowType::Time32(TimeUnit::Millisecond)) => Some(
-            BoundScalar::Int32(arr.as_primitive::<Time32MillisecondType>().value(0)),
-        ),
-        (PhysicalType::INT32, ArrowType::Decimal32(_, _)) => Some(BoundScalar::Int32(
-            arr.as_primitive::<Decimal32Type>().value(0),
-        )),
-        (PhysicalType::INT64, ArrowType::Int64) => {
-            Some(BoundScalar::Int64(arr.as_primitive::<Int64Type>().value(0)))
+        (PhysicalType::INT32, ArrowType::Decimal32(_, _)) => prim!(Decimal32Type, Int32),
+        (PhysicalType::INT64, ArrowType::Int64) => prim!(Int64Type, Int64),
+        (PhysicalType::INT64, ArrowType::UInt64) => prim!(UInt64Type, Int64, i64),
+        (PhysicalType::INT64, ArrowType::Time64(TimeUnit::Microsecond)) => {
+            prim!(Time64MicrosecondType, Int64)
         }
-        (PhysicalType::INT64, ArrowType::UInt64) => Some(BoundScalar::Int64(
-            arr.as_primitive::<UInt64Type>().value(0) as i64,
-        )),
-        (PhysicalType::INT64, ArrowType::Time64(TimeUnit::Microsecond)) => Some(
-            BoundScalar::Int64(arr.as_primitive::<Time64MicrosecondType>().value(0)),
-        ),
-        (PhysicalType::INT64, ArrowType::Time64(TimeUnit::Nanosecond)) => Some(BoundScalar::Int64(
-            arr.as_primitive::<Time64NanosecondType>().value(0),
-        )),
-        (PhysicalType::INT64, ArrowType::Timestamp(TimeUnit::Second, _)) => Some(
-            BoundScalar::Int64(arr.as_primitive::<TimestampSecondType>().value(0)),
-        ),
-        (PhysicalType::INT64, ArrowType::Timestamp(TimeUnit::Millisecond, _)) => Some(
-            BoundScalar::Int64(arr.as_primitive::<TimestampMillisecondType>().value(0)),
-        ),
-        (PhysicalType::INT64, ArrowType::Timestamp(TimeUnit::Microsecond, _)) => Some(
-            BoundScalar::Int64(arr.as_primitive::<TimestampMicrosecondType>().value(0)),
-        ),
-        (PhysicalType::INT64, ArrowType::Timestamp(TimeUnit::Nanosecond, _)) => Some(
-            BoundScalar::Int64(arr.as_primitive::<TimestampNanosecondType>().value(0)),
-        ),
-        (PhysicalType::INT64, ArrowType::Duration(TimeUnit::Second)) => Some(BoundScalar::Int64(
-            arr.as_primitive::<DurationSecondType>().value(0),
-        )),
-        (PhysicalType::INT64, ArrowType::Duration(TimeUnit::Millisecond)) => Some(
-            BoundScalar::Int64(arr.as_primitive::<DurationMillisecondType>().value(0)),
-        ),
-        (PhysicalType::INT64, ArrowType::Duration(TimeUnit::Microsecond)) => Some(
-            BoundScalar::Int64(arr.as_primitive::<DurationMicrosecondType>().value(0)),
-        ),
-        (PhysicalType::INT64, ArrowType::Duration(TimeUnit::Nanosecond)) => Some(
-            BoundScalar::Int64(arr.as_primitive::<DurationNanosecondType>().value(0)),
-        ),
-        (PhysicalType::INT64, ArrowType::Decimal64(_, _)) => Some(BoundScalar::Int64(
-            arr.as_primitive::<Decimal64Type>().value(0),
-        )),
-        (PhysicalType::FLOAT, ArrowType::Float32) => Some(BoundScalar::Float(
-            arr.as_primitive::<Float32Type>().value(0),
-        )),
-        (PhysicalType::DOUBLE, ArrowType::Float64) => Some(BoundScalar::Double(
-            arr.as_primitive::<Float64Type>().value(0),
-        )),
-        (PhysicalType::BYTE_ARRAY, ArrowType::Utf8) => Some(BoundScalar::ByteArray(
-            Bytes::copy_from_slice(arr.as_string::<i32>().value(0).as_bytes()),
-        )),
-        (PhysicalType::BYTE_ARRAY, ArrowType::LargeUtf8) => Some(BoundScalar::ByteArray(
-            Bytes::copy_from_slice(arr.as_string::<i64>().value(0).as_bytes()),
-        )),
-        (PhysicalType::BYTE_ARRAY, ArrowType::Utf8View) => Some(BoundScalar::ByteArray(
-            Bytes::copy_from_slice(arr.as_string_view().value(0).as_bytes()),
-        )),
-        (PhysicalType::BYTE_ARRAY, ArrowType::Binary) => Some(BoundScalar::ByteArray(
-            Bytes::copy_from_slice(arr.as_binary::<i32>().value(0)),
-        )),
-        (PhysicalType::BYTE_ARRAY, ArrowType::LargeBinary) => Some(BoundScalar::ByteArray(
-            Bytes::copy_from_slice(arr.as_binary::<i64>().value(0)),
-        )),
-        (PhysicalType::BYTE_ARRAY, ArrowType::BinaryView) => Some(BoundScalar::ByteArray(
-            Bytes::copy_from_slice(arr.as_binary_view().value(0)),
-        )),
-        (PhysicalType::FIXED_LEN_BYTE_ARRAY, ArrowType::Float16) if col_desc.type_length() == 2 => {
-            Some(BoundScalar::Float16(
-                arr.as_primitive::<Float16Type>().value(0),
+        (PhysicalType::INT64, ArrowType::Time64(TimeUnit::Nanosecond)) => {
+            prim!(Time64NanosecondType, Int64)
+        }
+        (PhysicalType::INT64, ArrowType::Timestamp(TimeUnit::Second, _)) => {
+            prim!(TimestampSecondType, Int64)
+        }
+        (PhysicalType::INT64, ArrowType::Timestamp(TimeUnit::Millisecond, _)) => {
+            prim!(TimestampMillisecondType, Int64)
+        }
+        (PhysicalType::INT64, ArrowType::Timestamp(TimeUnit::Microsecond, _)) => {
+            prim!(TimestampMicrosecondType, Int64)
+        }
+        (PhysicalType::INT64, ArrowType::Timestamp(TimeUnit::Nanosecond, _)) => {
+            prim!(TimestampNanosecondType, Int64)
+        }
+        (PhysicalType::INT64, ArrowType::Duration(TimeUnit::Second)) => {
+            prim!(DurationSecondType, Int64)
+        }
+        (PhysicalType::INT64, ArrowType::Duration(TimeUnit::Millisecond)) => {
+            prim!(DurationMillisecondType, Int64)
+        }
+        (PhysicalType::INT64, ArrowType::Duration(TimeUnit::Microsecond)) => {
+            prim!(DurationMicrosecondType, Int64)
+        }
+        (PhysicalType::INT64, ArrowType::Duration(TimeUnit::Nanosecond)) => {
+            prim!(DurationNanosecondType, Int64)
+        }
+        (PhysicalType::INT64, ArrowType::Decimal64(_, _)) => prim!(Decimal64Type, Int64),
+        (PhysicalType::FLOAT, ArrowType::Float32) => prim!(Float32Type, Float),
+        (PhysicalType::DOUBLE, ArrowType::Float64) => prim!(Float64Type, Double),
+        (PhysicalType::BYTE_ARRAY, ArrowType::Utf8) => Some(if arr.is_null(0) {
+            BoundScalar::Null
+        } else {
+            BoundScalar::ByteArray(Bytes::copy_from_slice(
+                arr.as_string::<i32>().value(0).as_bytes(),
             ))
+        }),
+        (PhysicalType::BYTE_ARRAY, ArrowType::LargeUtf8) => Some(if arr.is_null(0) {
+            BoundScalar::Null
+        } else {
+            BoundScalar::ByteArray(Bytes::copy_from_slice(
+                arr.as_string::<i64>().value(0).as_bytes(),
+            ))
+        }),
+        (PhysicalType::BYTE_ARRAY, ArrowType::Utf8View) => Some(if arr.is_null(0) {
+            BoundScalar::Null
+        } else {
+            BoundScalar::ByteArray(Bytes::copy_from_slice(
+                arr.as_string_view().value(0).as_bytes(),
+            ))
+        }),
+        (PhysicalType::BYTE_ARRAY, ArrowType::Binary) => Some(if arr.is_null(0) {
+            BoundScalar::Null
+        } else {
+            BoundScalar::ByteArray(Bytes::copy_from_slice(arr.as_binary::<i32>().value(0)))
+        }),
+        (PhysicalType::BYTE_ARRAY, ArrowType::LargeBinary) => Some(if arr.is_null(0) {
+            BoundScalar::Null
+        } else {
+            BoundScalar::ByteArray(Bytes::copy_from_slice(arr.as_binary::<i64>().value(0)))
+        }),
+        (PhysicalType::BYTE_ARRAY, ArrowType::BinaryView) => Some(if arr.is_null(0) {
+            BoundScalar::Null
+        } else {
+            BoundScalar::ByteArray(Bytes::copy_from_slice(arr.as_binary_view().value(0)))
+        }),
+        (PhysicalType::FIXED_LEN_BYTE_ARRAY, ArrowType::Float16) if col_desc.type_length() == 2 => {
+            prim!(Float16Type, Float16, f16)
         }
         (PhysicalType::FIXED_LEN_BYTE_ARRAY, ArrowType::FixedSizeBinary(len))
             if *len > 0 && col_desc.type_length() == *len =>
         {
-            Some(BoundScalar::FixedLenByteArray(Bytes::copy_from_slice(
-                arr.as_fixed_size_binary().value(0),
-            )))
+            Some(if arr.is_null(0) {
+                BoundScalar::Null
+            } else {
+                BoundScalar::FixedLenByteArray(Bytes::copy_from_slice(
+                    arr.as_fixed_size_binary().value(0),
+                ))
+            })
         }
         _ => None,
     }
@@ -447,7 +450,7 @@ impl DictMatch {
 fn eval_fixed_width_dict<const N: usize>(
     raw: &[u8],
     num_values: usize,
-    mut pred: impl FnMut(&[u8; N]) -> bool,
+    target: [u8; N],
 ) -> Result<DictMatch> {
     let required = num_values
         .checked_mul(N)
@@ -463,7 +466,7 @@ fn eval_fixed_width_dict<const N: usize>(
         .0
         .iter()
         .enumerate()
-        .filter_map(|(i, chunk)| pred(chunk).then_some(i as u32))
+        .filter_map(|(i, chunk)| (*chunk == target).then_some(i as u32))
         .collect();
     Ok(DictMatch::from_matches(num_values, &matches))
 }
@@ -525,25 +528,20 @@ fn eval_dict_eq(
             Ok(DictMatch::from_matches(num_values, &matches))
         }
         BoundScalar::Int32(target) => {
-            let bytes = target.to_le_bytes();
-            eval_fixed_width_dict::<4>(raw, num_values, |c| *c == bytes)
+            eval_fixed_width_dict::<4>(raw, num_values, target.to_le_bytes())
         }
         BoundScalar::Int64(target) => {
-            let bytes = target.to_le_bytes();
-            eval_fixed_width_dict::<8>(raw, num_values, |c| *c == bytes)
+            eval_fixed_width_dict::<8>(raw, num_values, target.to_le_bytes())
         }
+        // Bitwise equality matches `arrow_ord::cmp::eq` (IEEE 754 totalOrder).
         BoundScalar::Float16(target) => {
-            // Bitwise equality matches `arrow_ord::cmp::eq` (IEEE 754 totalOrder).
-            let bytes = target.to_le_bytes();
-            eval_fixed_width_dict::<2>(raw, num_values, |c| *c == bytes)
+            eval_fixed_width_dict::<2>(raw, num_values, target.to_le_bytes())
         }
         BoundScalar::Float(target) => {
-            let bytes = target.to_le_bytes();
-            eval_fixed_width_dict::<4>(raw, num_values, |c| *c == bytes)
+            eval_fixed_width_dict::<4>(raw, num_values, target.to_le_bytes())
         }
         BoundScalar::Double(target) => {
-            let bytes = target.to_le_bytes();
-            eval_fixed_width_dict::<8>(raw, num_values, |c| *c == bytes)
+            eval_fixed_width_dict::<8>(raw, num_values, target.to_le_bytes())
         }
         BoundScalar::ByteArray(target) => {
             let target = target.as_ref();
@@ -600,11 +598,494 @@ fn eval_dict_eq(
     }
 }
 
-/// Evaluates `expr` directly on dictionary-encoded pages for `leaf_idx`.
-///
-/// Caller must have verified [`is_all_dictionary_encoded`] for every row group
-/// in `row_groups`. Returns `(filters, processed_rows)` for
-/// [`ReadPlanBuilder::apply_filter_results`](crate::arrow::arrow_reader::ReadPlanBuilder).
+/// [`ColumnValueDecoder`] that evaluates a [`BoundExpr`] directly on encoded
+/// Parquet pages (`RLE_DICTIONARY`, `PLAIN_DICTIONARY`, and `PLAIN`) into a
+/// [`BooleanBufferBuilder`] without materializing Arrow arrays.
+struct FilterValueDecoder {
+    col_desc: ColumnDescPtr,
+    expr: BoundExpr,
+    dict: Option<(DictMatch, u32)>,
+    page: Option<PageFilterDecoder>,
+    rle_scratch: [u32; 1024],
+}
+
+enum PageFilterDecoder {
+    Const(bool),
+    Dict {
+        rle: Option<RleDecoder>,
+        value_data: Bytes,
+    },
+    Plain {
+        data: Bytes,
+        /// Byte offset for all physical types except `BOOLEAN` (bit offset).
+        offset: usize,
+    },
+}
+
+impl FilterValueDecoder {
+    fn with_expr(col_desc: ColumnDescPtr, expr: BoundExpr) -> Self {
+        Self {
+            col_desc,
+            expr,
+            dict: None,
+            page: None,
+            rle_scratch: [0u32; 1024],
+        }
+    }
+
+    /// Returns `Some(val)` if every row in an all-dictionary column chunk
+    /// evaluates to the constant `val`, allowing all data pages to be skipped.
+    fn const_dict_chunk_result(&self, null_matches: bool) -> Option<bool> {
+        let (dict_match, _) = self.dict.as_ref()?;
+        if matches!(dict_match, DictMatch::None) && !null_matches {
+            Some(false)
+        } else if matches!(dict_match, DictMatch::All)
+            && (null_matches || self.col_desc.max_def_level() == 0)
+        {
+            Some(true)
+        } else {
+            None
+        }
+    }
+}
+
+impl ColumnValueDecoder for FilterValueDecoder {
+    type Buffer = BooleanBufferBuilder;
+
+    fn new(_col: &ColumnDescPtr) -> Self {
+        unreachable!("FilterValueDecoder must be constructed via FilterValueDecoder::with_expr")
+    }
+
+    fn set_dict(
+        &mut self,
+        buf: Bytes,
+        num_values: u32,
+        encoding: Encoding,
+        _is_sorted: bool,
+    ) -> Result<()> {
+        let dict_match = eval_dict_expr(
+            &self.expr,
+            self.col_desc.as_ref(),
+            &buf,
+            num_values as usize,
+            encoding,
+        )?;
+        self.dict = Some((dict_match, num_values));
+        Ok(())
+    }
+
+    fn set_data(
+        &mut self,
+        encoding: Encoding,
+        data: Bytes,
+        _num_levels: usize,
+        num_values: Option<usize>,
+    ) -> Result<()> {
+        self.page = Some(match encoding {
+            Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY => {
+                let (dict_match, _) = self.dict.as_ref().ok_or_else(|| {
+                    general_err!(
+                        "Dictionary-encoded data page encountered without a dictionary page"
+                    )
+                })?;
+                if num_values == Some(0) || matches!(dict_match, DictMatch::None) {
+                    PageFilterDecoder::Const(false)
+                } else if matches!(dict_match, DictMatch::All) {
+                    PageFilterDecoder::Const(true)
+                } else {
+                    PageFilterDecoder::Dict {
+                        rle: None,
+                        value_data: data,
+                    }
+                }
+            }
+            Encoding::PLAIN => PageFilterDecoder::Plain { data, offset: 0 },
+            other => {
+                return Err(nyi_err!(
+                    "Unsupported encoding {other} for encoded filter pushdown"
+                ));
+            }
+        });
+        Ok(())
+    }
+
+    fn read(&mut self, out: &mut Self::Buffer, num_values: usize) -> Result<usize> {
+        if num_values == 0 {
+            return Ok(0);
+        }
+        let page = self
+            .page
+            .as_mut()
+            .ok_or_else(|| general_err!("no data page set on FilterValueDecoder"))?;
+        match page {
+            PageFilterDecoder::Const(val) => {
+                out.append_n(num_values, *val);
+            }
+            PageFilterDecoder::Dict { rle, value_data } => {
+                let (dict_match, dict_len) = self.dict.as_ref().unwrap();
+                let rle = get_or_init_rle(rle, value_data)?;
+                eval_rle_into(
+                    rle,
+                    num_values,
+                    &mut self.rle_scratch,
+                    *dict_len,
+                    dict_match,
+                    out,
+                )?;
+            }
+            PageFilterDecoder::Plain { data, offset } => {
+                eval_plain_expr(
+                    &self.expr,
+                    self.col_desc.as_ref(),
+                    data.as_ref(),
+                    offset,
+                    num_values,
+                    out,
+                )?;
+            }
+        }
+        Ok(num_values)
+    }
+
+    fn skip_values(&mut self, num_values: usize) -> Result<usize> {
+        if num_values == 0 {
+            return Ok(0);
+        }
+        let page = self
+            .page
+            .as_mut()
+            .ok_or_else(|| general_err!("no data page set on FilterValueDecoder"))?;
+        match page {
+            PageFilterDecoder::Const(_) => Ok(num_values),
+            PageFilterDecoder::Dict { rle, value_data } => {
+                let rle = get_or_init_rle(rle, value_data)?;
+                let skipped = rle.skip(num_values)?;
+                if skipped != num_values {
+                    return Err(general_err!("Truncated dictionary indices while skipping"));
+                }
+                Ok(skipped)
+            }
+            PageFilterDecoder::Plain { data, offset } => {
+                skip_plain(self.col_desc.as_ref(), data.as_ref(), offset, num_values)?;
+                Ok(num_values)
+            }
+        }
+    }
+}
+
+fn eval_plain_expr(
+    expr: &BoundExpr,
+    col_desc: &ColumnDescriptor,
+    raw: &[u8],
+    offset: &mut usize,
+    num_values: usize,
+    out: &mut BooleanBufferBuilder,
+) -> Result<()> {
+    match expr {
+        BoundExpr::Compare {
+            op: CompareOp::Eq,
+            value,
+        } => eval_plain_eq(value, col_desc, raw, offset, num_values, out),
+        BoundExpr::And(children) if children.is_empty() => {
+            skip_plain(col_desc, raw, offset, num_values)?;
+            out.append_n(num_values, true);
+            Ok(())
+        }
+        BoundExpr::And(children) if children.len() == 1 => {
+            eval_plain_expr(&children[0], col_desc, raw, offset, num_values, out)
+        }
+        BoundExpr::And(children) => {
+            let start_offset = *offset;
+            let mut acc_builder = BooleanBufferBuilder::new(num_values);
+            eval_plain_expr(
+                &children[0],
+                col_desc,
+                raw,
+                offset,
+                num_values,
+                &mut acc_builder,
+            )?;
+            let mut acc = acc_builder.finish();
+            let end_offset = *offset;
+            for child in &children[1..] {
+                let mut child_offset = start_offset;
+                let mut child_builder = BooleanBufferBuilder::new(num_values);
+                eval_plain_expr(
+                    child,
+                    col_desc,
+                    raw,
+                    &mut child_offset,
+                    num_values,
+                    &mut child_builder,
+                )?;
+                acc = &acc & &child_builder.finish();
+            }
+            *offset = end_offset;
+            out.append_buffer(&acc);
+            Ok(())
+        }
+    }
+}
+
+fn eval_plain_fixed_width<const N: usize>(
+    raw: &[u8],
+    offset: &mut usize,
+    num_values: usize,
+    target: [u8; N],
+    out: &mut BooleanBufferBuilder,
+) -> Result<()> {
+    let bytes_needed = num_values
+        .checked_mul(N)
+        .ok_or_else(|| general_err!("plain page size overflow"))?;
+    let end = offset
+        .checked_add(bytes_needed)
+        .ok_or_else(|| general_err!("plain page offset overflow"))?;
+    if end > raw.len() {
+        return Err(eof_err!(
+            "PLAIN page truncated: need {end} bytes, got {}",
+            raw.len()
+        ));
+    }
+    let slice = &raw[*offset..end];
+    let (items, _) = slice.as_chunks::<N>();
+    let (chunks, rem) = items.as_chunks::<64>();
+    for chunk in chunks {
+        let mut word = 0u64;
+        for (i, item) in chunk.iter().enumerate() {
+            word |= ((*item == target) as u64) << i;
+        }
+        out.append_word(word, 64);
+    }
+    if !rem.is_empty() {
+        let mut word = 0u64;
+        for (i, item) in rem.iter().enumerate() {
+            word |= ((*item == target) as u64) << i;
+        }
+        out.append_word(word, rem.len());
+    }
+    *offset = end;
+    Ok(())
+}
+
+fn eval_plain_eq(
+    val: &BoundScalar,
+    col_desc: &ColumnDescriptor,
+    raw: &[u8],
+    offset: &mut usize,
+    num_values: usize,
+    out: &mut BooleanBufferBuilder,
+) -> Result<()> {
+    match val {
+        BoundScalar::Null => {
+            skip_plain(col_desc, raw, offset, num_values)?;
+            out.append_n(num_values, false);
+            Ok(())
+        }
+        BoundScalar::Boolean(target) => {
+            let end_bit = offset
+                .checked_add(num_values)
+                .ok_or_else(|| general_err!("plain boolean offset overflow"))?;
+            let required_bytes = end_bit.div_ceil(8);
+            if required_bytes > raw.len() {
+                return Err(eof_err!(
+                    "PLAIN boolean page truncated: need {required_bytes} bytes, got {}",
+                    raw.len()
+                ));
+            }
+            for bit in *offset..end_bit {
+                let b = (raw[bit / 8] >> (bit % 8)) & 1 != 0;
+                out.append(b == *target);
+            }
+            *offset = end_bit;
+            Ok(())
+        }
+        BoundScalar::Int32(target) => {
+            eval_plain_fixed_width::<4>(raw, offset, num_values, target.to_le_bytes(), out)
+        }
+        BoundScalar::Int64(target) => {
+            eval_plain_fixed_width::<8>(raw, offset, num_values, target.to_le_bytes(), out)
+        }
+        BoundScalar::Float16(target) => {
+            eval_plain_fixed_width::<2>(raw, offset, num_values, target.to_le_bytes(), out)
+        }
+        BoundScalar::Float(target) => {
+            eval_plain_fixed_width::<4>(raw, offset, num_values, target.to_le_bytes(), out)
+        }
+        BoundScalar::Double(target) => {
+            eval_plain_fixed_width::<8>(raw, offset, num_values, target.to_le_bytes(), out)
+        }
+        BoundScalar::ByteArray(target) => {
+            let target = target.as_ref();
+            let mut pos = *offset;
+            let mut word = 0u64;
+            let mut bit = 0usize;
+            for i in 0..num_values {
+                let len_end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| general_err!("plain byte array offset overflow"))?;
+                if len_end > raw.len() {
+                    return Err(eof_err!("PLAIN byte array page truncated at value {i}"));
+                }
+                let len = u32::from_le_bytes(raw[pos..len_end].try_into().unwrap()) as usize;
+                let data_end = len_end
+                    .checked_add(len)
+                    .ok_or_else(|| general_err!("plain byte array length overflow"))?;
+                if data_end > raw.len() {
+                    return Err(eof_err!("PLAIN byte array page truncated at value {i}"));
+                }
+                word |= ((&raw[len_end..data_end] == target) as u64) << bit;
+                bit += 1;
+                if bit == 64 {
+                    out.append_word(word, 64);
+                    word = 0;
+                    bit = 0;
+                }
+                pos = data_end;
+            }
+            if bit > 0 {
+                out.append_word(word, bit);
+            }
+            *offset = pos;
+            Ok(())
+        }
+        BoundScalar::FixedLenByteArray(target) => {
+            let type_len = usize::try_from(col_desc.type_length())
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    general_err!(
+                        "invalid FIXED_LEN_BYTE_ARRAY type_length {}",
+                        col_desc.type_length()
+                    )
+                })?;
+            let bytes_needed = num_values
+                .checked_mul(type_len)
+                .ok_or_else(|| general_err!("plain FLBA size overflow"))?;
+            let end = offset
+                .checked_add(bytes_needed)
+                .ok_or_else(|| general_err!("plain FLBA offset overflow"))?;
+            if end > raw.len() {
+                return Err(eof_err!(
+                    "PLAIN FLBA page truncated: need {end} bytes, got {}",
+                    raw.len()
+                ));
+            }
+            let target = target.as_ref();
+            let mut word = 0u64;
+            let mut bit = 0usize;
+            for chunk in raw[*offset..end].chunks_exact(type_len) {
+                word |= ((chunk == target) as u64) << bit;
+                bit += 1;
+                if bit == 64 {
+                    out.append_word(word, 64);
+                    word = 0;
+                    bit = 0;
+                }
+            }
+            if bit > 0 {
+                out.append_word(word, bit);
+            }
+            *offset = end;
+            Ok(())
+        }
+    }
+}
+
+fn skip_plain(
+    col_desc: &ColumnDescriptor,
+    raw: &[u8],
+    offset: &mut usize,
+    num_values: usize,
+) -> Result<()> {
+    match col_desc.physical_type() {
+        PhysicalType::BOOLEAN => {
+            let end_bit = offset
+                .checked_add(num_values)
+                .ok_or_else(|| general_err!("plain boolean skip overflow"))?;
+            if end_bit.div_ceil(8) > raw.len() {
+                return Err(eof_err!("PLAIN boolean page truncated while skipping"));
+            }
+            *offset = end_bit;
+            Ok(())
+        }
+        PhysicalType::INT32 | PhysicalType::FLOAT => {
+            let end = offset
+                .checked_add(
+                    num_values
+                        .checked_mul(4)
+                        .ok_or_else(|| general_err!("overflow"))?,
+                )
+                .ok_or_else(|| general_err!("overflow"))?;
+            if end > raw.len() {
+                return Err(eof_err!("PLAIN page truncated while skipping"));
+            }
+            *offset = end;
+            Ok(())
+        }
+        PhysicalType::INT64 | PhysicalType::DOUBLE => {
+            let end = offset
+                .checked_add(
+                    num_values
+                        .checked_mul(8)
+                        .ok_or_else(|| general_err!("overflow"))?,
+                )
+                .ok_or_else(|| general_err!("overflow"))?;
+            if end > raw.len() {
+                return Err(eof_err!("PLAIN page truncated while skipping"));
+            }
+            *offset = end;
+            Ok(())
+        }
+        PhysicalType::FIXED_LEN_BYTE_ARRAY => {
+            let type_len = usize::try_from(col_desc.type_length())
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    general_err!(
+                        "invalid FIXED_LEN_BYTE_ARRAY type_length {}",
+                        col_desc.type_length()
+                    )
+                })?;
+            let end = offset
+                .checked_add(
+                    num_values
+                        .checked_mul(type_len)
+                        .ok_or_else(|| general_err!("overflow"))?,
+                )
+                .ok_or_else(|| general_err!("overflow"))?;
+            if end > raw.len() {
+                return Err(eof_err!("PLAIN FLBA page truncated while skipping"));
+            }
+            *offset = end;
+            Ok(())
+        }
+        PhysicalType::BYTE_ARRAY => {
+            let mut pos = *offset;
+            for i in 0..num_values {
+                let len_end = pos
+                    .checked_add(4)
+                    .ok_or_else(|| general_err!("plain byte array skip overflow"))?;
+                if len_end > raw.len() {
+                    return Err(eof_err!("PLAIN byte array truncated while skipping {i}"));
+                }
+                let len = u32::from_le_bytes(raw[pos..len_end].try_into().unwrap()) as usize;
+                let data_end = len_end
+                    .checked_add(len)
+                    .ok_or_else(|| general_err!("plain byte array skip length overflow"))?;
+                if data_end > raw.len() {
+                    return Err(eof_err!("PLAIN byte array truncated while skipping {i}"));
+                }
+                pos = data_end;
+            }
+            *offset = pos;
+            Ok(())
+        }
+        PhysicalType::INT96 => Err(nyi_err!("Unsupported physical type INT96 for PLAIN skip")),
+    }
+}
+
+/// Evaluates `expr` directly on encoded pages for `leaf_idx` using
+/// [`GenericColumnReader`] and [`FilterValueDecoder`].
 pub(crate) fn evaluate_encoded_predicate(
     row_groups: &dyn RowGroups,
     leaf_idx: usize,
@@ -617,162 +1098,285 @@ pub(crate) fn evaluate_encoded_predicate(
         .file_metadata()
         .schema_descr()
         .column(leaf_idx);
-
+    let max_def_level = col_desc.max_def_level();
     let null_matches = expr.eval_null().is_true();
-    let multi_row_group = row_groups.row_groups().nth(1).is_some();
+
     let mut remaining_selection = prior_selection.cloned();
     let mut filters: Vec<BooleanArray> = Vec::new();
     let mut processed_rows: usize = 0;
     let mut matched_rows: usize = 0;
 
-    'chunks: for page_reader_res in row_groups.column_chunks(leaf_idx)? {
-        let mut page_reader = page_reader_res?;
-        let mut current_dict: Option<(DictMatch, u32)> = None;
+    let mut def_buf =
+        (max_def_level > 0).then(|| DefinitionLevelBuffer::new(&col_desc, max_def_level == 1));
+    let mut non_null_out = BooleanBufferBuilder::new(0);
 
-        loop {
-            if limit.is_some_and(|lim| matched_rows >= lim)
-                || remaining_selection
-                    .as_ref()
-                    .is_some_and(|s| !s.selects_any())
+    let rg_metas: Vec<_> = row_groups.row_groups().collect();
+    for (rg_meta, page_reader_res) in rg_metas
+        .into_iter()
+        .zip(row_groups.column_chunks(leaf_idx)?)
+    {
+        if limit.is_some_and(|lim| matched_rows >= lim)
+            || remaining_selection
+                .as_ref()
+                .is_some_and(|s| !s.selects_any())
+        {
+            break;
+        }
+
+        let rg_rows = rg_meta.num_rows() as usize;
+        let rg_sel = match remaining_selection.as_mut() {
+            Some(rem) => {
+                let sel = rem.split_off(rg_rows);
+                if !sel.selects_any() {
+                    continue;
+                }
+                Some(sel)
+            }
+            None => None,
+        };
+
+        let page_reader = page_reader_res?;
+        let def_decoder = (max_def_level > 0)
+            .then(|| DefinitionLevelBufferDecoder::new(max_def_level, max_def_level == 1));
+        let mut col_reader = GenericColumnReader::<
+            RepetitionLevelDecoderImpl,
+            DefinitionLevelBufferDecoder,
+            FilterValueDecoder,
+        >::new_with_decoders(
+            col_desc.clone(),
+            page_reader,
+            FilterValueDecoder::with_expr(col_desc.clone(), expr.clone()),
+            def_decoder,
+            None,
+        );
+
+        // O(1) whole-row-group skip when every page in this chunk is dictionary-encoded
+        // and the dictionary match is constant (None or All).
+        if is_all_dictionary_encoded(rg_meta.column(leaf_idx)) {
+            col_reader.read_dictionary_if_next()?;
+            if let Some(const_val) = col_reader
+                .values_decoder()
+                .const_dict_chunk_result(null_matches)
             {
-                break 'chunks;
-            }
-
-            if let Some(meta) = page_reader.peek_next_page()? {
-                if meta.is_dict {
-                    // Only defer the dictionary when scanning multiple row groups with a
-                    // prior selection that might skip an entire chunk.
-                    if multi_row_group
-                        && remaining_selection.is_some()
-                        && page_reader.supports_deferred_dictionary()
-                    {
-                        page_reader.skip_next_page()?;
-                        continue;
-                    }
-                } else if let Some(page_rows) = meta.num_rows.or(meta.num_levels) {
-                    let chunk_const = current_dict.as_ref().and_then(|(m, _)| {
-                        if matches!(m, DictMatch::None) && !null_matches {
-                            Some(false)
-                        } else if matches!(m, DictMatch::All)
-                            && (null_matches || col_desc.max_def_level() == 0)
-                        {
-                            Some(true)
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(val) = chunk_const {
-                        let selected = match remaining_selection.as_mut() {
-                            Some(rem) => rem.split_off(page_rows).row_count(),
-                            None => page_rows,
-                        };
-                        page_reader.skip_next_page()?;
-                        if selected > 0 {
-                            let buf = if val {
-                                BooleanBuffer::new_set(selected)
-                            } else {
-                                BooleanBuffer::new_unset(selected)
-                            };
-                            if push_filter(
-                                BooleanArray::new(buf, None),
-                                limit,
-                                &mut processed_rows,
-                                &mut matched_rows,
-                                &mut filters,
-                            ) {
-                                break 'chunks;
-                            }
-                        }
-                        continue;
-                    }
-
-                    if let Some(rem) = remaining_selection.as_mut() {
-                        let page_sel = rem.split_off(page_rows);
-                        if !page_sel.selects_any() {
-                            page_reader.skip_next_page()?;
-                            continue;
-                        }
-                        let Some(page) = page_reader.get_next_page()? else {
-                            break;
-                        };
-                        let filter = eval_page_with_dict(
-                            &col_desc,
-                            page,
-                            &mut page_reader,
-                            &mut current_dict,
-                            expr,
-                            null_matches,
-                            Some(page_sel),
-                        )?;
-                        if push_filter(
-                            filter,
-                            limit,
-                            &mut processed_rows,
-                            &mut matched_rows,
-                            &mut filters,
-                        ) {
-                            break 'chunks;
-                        }
-                        continue;
-                    }
-                }
-            }
-
-            let Some(page) = page_reader.get_next_page()? else {
-                break;
-            };
-            match page {
-                Page::DictionaryPage {
-                    buf,
-                    num_values,
-                    encoding,
-                    ..
-                } => {
-                    let m = eval_dict_expr(
-                        expr,
-                        col_desc.as_ref(),
-                        &buf,
-                        num_values as usize,
-                        encoding,
-                    )?;
-                    current_dict = Some((m, num_values));
-                }
-                data_page => {
-                    let page_rows = data_page.num_values() as usize;
-                    let page_sel = match remaining_selection.as_mut() {
-                        Some(rem) => {
-                            let sel = rem.split_off(page_rows);
-                            if !sel.selects_any() {
-                                continue;
-                            }
-                            Some(sel)
-                        }
-                        None => None,
+                let selected = rg_sel.as_ref().map(|s| s.row_count()).unwrap_or(rg_rows);
+                if selected > 0 {
+                    let buf = if const_val {
+                        BooleanBuffer::new_set(selected)
+                    } else {
+                        BooleanBuffer::new_unset(selected)
                     };
-                    let filter = eval_page_with_dict(
-                        &col_desc,
-                        data_page,
-                        &mut page_reader,
-                        &mut current_dict,
-                        expr,
-                        null_matches,
-                        page_sel,
-                    )?;
                     if push_filter(
-                        filter,
+                        BooleanArray::new(buf, None),
                         limit,
                         &mut processed_rows,
                         &mut matched_rows,
                         &mut filters,
                     ) {
-                        break 'chunks;
+                        break;
                     }
+                }
+                continue;
+            }
+        }
+
+        match rg_sel {
+            None => {
+                let mut remaining = rg_rows;
+                while remaining > 0 {
+                    let chunk = remaining.min(UNFILTERED_CHUNK_ROWS);
+                    let mut out = BooleanBufferBuilder::new(chunk);
+                    let read = read_selected_rows(
+                        &mut col_reader,
+                        chunk,
+                        def_buf.as_mut(),
+                        &mut non_null_out,
+                        null_matches,
+                        &mut out,
+                    )?;
+                    if read == 0 {
+                        break;
+                    }
+                    remaining -= read;
+                    if push_filter(
+                        BooleanArray::new(out.finish(), None),
+                        limit,
+                        &mut processed_rows,
+                        &mut matched_rows,
+                        &mut filters,
+                    ) {
+                        return Ok((filters, processed_rows));
+                    }
+                }
+            }
+            Some(sel) => {
+                let selected_rows = sel.row_count();
+                let mut out = BooleanBufferBuilder::new(selected_rows);
+                if let Some(mask) = sel.as_mask() {
+                    let mut chunk_out = BooleanBufferBuilder::new(UNFILTERED_CHUNK_ROWS);
+                    let mut pos = 0usize;
+                    while pos < mask.len() && out.len() < selected_rows {
+                        let chunk_len = (mask.len() - pos).min(UNFILTERED_CHUNK_ROWS);
+                        let chunk_mask = mask.slice(pos, chunk_len);
+                        let set_bits = chunk_mask.count_set_bits();
+                        if set_bits == 0 {
+                            let skipped = col_reader.skip_records(chunk_len)?;
+                            if skipped != chunk_len {
+                                return Err(general_err!(
+                                    "Expected to skip {chunk_len} rows, skipped {skipped}"
+                                ));
+                            }
+                        } else {
+                            chunk_out.truncate(0);
+                            let read = read_selected_rows(
+                                &mut col_reader,
+                                chunk_len,
+                                def_buf.as_mut(),
+                                &mut non_null_out,
+                                null_matches,
+                                &mut chunk_out,
+                            )?;
+                            if read != chunk_len {
+                                return Err(general_err!(
+                                    "Expected to read {chunk_len} rows, read {read}"
+                                ));
+                            }
+                            let chunk_slice = chunk_out.as_slice();
+                            if set_bits == chunk_len {
+                                out.append_packed_range(0..chunk_len, chunk_slice);
+                            } else {
+                                for (start, end) in chunk_mask.set_slices() {
+                                    out.append_packed_range(start..end, chunk_slice);
+                                }
+                            }
+                        }
+                        pos += chunk_len;
+                    }
+                } else {
+                    for &selector in sel.iter() {
+                        if out.len() == selected_rows {
+                            break;
+                        }
+                        apply_selector(
+                            selector,
+                            &mut col_reader,
+                            def_buf.as_mut(),
+                            &mut non_null_out,
+                            null_matches,
+                            &mut out,
+                        )?;
+                    }
+                }
+                if push_filter(
+                    BooleanArray::new(out.finish(), None),
+                    limit,
+                    &mut processed_rows,
+                    &mut matched_rows,
+                    &mut filters,
+                ) {
+                    break;
                 }
             }
         }
     }
 
     Ok((filters, processed_rows))
+}
+
+fn apply_selector(
+    selector: RowSelector,
+    col_reader: &mut GenericColumnReader<
+        RepetitionLevelDecoderImpl,
+        DefinitionLevelBufferDecoder,
+        FilterValueDecoder,
+    >,
+    def_buf: Option<&mut DefinitionLevelBuffer>,
+    non_null_out: &mut BooleanBufferBuilder,
+    null_matches: bool,
+    out: &mut BooleanBufferBuilder,
+) -> Result<()> {
+    if selector.row_count == 0 {
+        return Ok(());
+    }
+    if selector.skip {
+        let skipped = col_reader.skip_records(selector.row_count)?;
+        if skipped != selector.row_count {
+            return Err(general_err!(
+                "Expected to skip {} rows, skipped {skipped}",
+                selector.row_count
+            ));
+        }
+        return Ok(());
+    }
+    let read = read_selected_rows(
+        col_reader,
+        selector.row_count,
+        def_buf,
+        non_null_out,
+        null_matches,
+        out,
+    )?;
+    if read != selector.row_count {
+        return Err(general_err!(
+            "Expected to read {} rows, read {read}",
+            selector.row_count
+        ));
+    }
+    Ok(())
+}
+
+fn read_selected_rows(
+    col_reader: &mut GenericColumnReader<
+        RepetitionLevelDecoderImpl,
+        DefinitionLevelBufferDecoder,
+        FilterValueDecoder,
+    >,
+    row_count: usize,
+    def_buf: Option<&mut DefinitionLevelBuffer>,
+    non_null_out: &mut BooleanBufferBuilder,
+    null_matches: bool,
+    out: &mut BooleanBufferBuilder,
+) -> Result<usize> {
+    match def_buf {
+        None => {
+            let (records, _, _) = col_reader.read_records(row_count, None, None, out)?;
+            Ok(records)
+        }
+        Some(def_buf) => {
+            non_null_out.truncate(0);
+            let (records, non_nulls, _) =
+                col_reader.read_records(row_count, Some(def_buf), None, non_null_out)?;
+            let bitmask = def_buf.consume_bitmask();
+            let _ = def_buf.consume_levels();
+            if records == 0 {
+                return Ok(0);
+            }
+            if non_nulls == 0 {
+                out.append_n(records, null_matches);
+                return Ok(records);
+            }
+            if non_nulls == records || bitmask.is_none() {
+                out.append_packed_range(0..records, non_null_out.as_slice());
+                return Ok(records);
+            }
+            let valid = BooleanBuffer::new(bitmask.unwrap(), 0, records);
+            let non_null_slice = non_null_out.as_slice();
+            let mut prev_end = 0usize;
+            let mut value_idx = 0usize;
+            for (start, end) in valid.set_slices() {
+                if start > prev_end {
+                    out.append_n(start - prev_end, null_matches);
+                }
+                let run_len = end - start;
+                out.append_packed_range(value_idx..value_idx + run_len, non_null_slice);
+                value_idx += run_len;
+                prev_end = end;
+            }
+            if prev_end < records {
+                out.append_n(records - prev_end, null_matches);
+            }
+            Ok(records)
+        }
+    }
 }
 
 fn push_filter(
@@ -796,285 +1400,6 @@ fn push_filter(
             false
         }
     }
-}
-
-fn eval_page_with_dict(
-    col_desc: &ColumnDescPtr,
-    page: Page,
-    page_reader: &mut Box<dyn PageReader>,
-    current_dict: &mut Option<(DictMatch, u32)>,
-    expr: &BoundExpr,
-    null_matches: bool,
-    page_selection: Option<RowSelection>,
-) -> Result<BooleanArray> {
-    if current_dict.is_none()
-        && let Some(Page::DictionaryPage {
-            buf,
-            num_values,
-            encoding,
-            ..
-        }) = page_reader.take_deferred_dictionary()?
-    {
-        let m = eval_dict_expr(expr, col_desc.as_ref(), &buf, num_values as usize, encoding)?;
-        *current_dict = Some((m, num_values));
-    }
-
-    let (dict_match, dict_len) = current_dict.as_ref().ok_or_else(|| {
-        general_err!("Dictionary-encoded data page encountered without a dictionary page")
-    })?;
-    evaluate_dict_data_page(
-        col_desc,
-        page,
-        dict_match,
-        *dict_len,
-        null_matches,
-        page_selection,
-    )
-}
-
-fn evaluate_dict_data_page(
-    col_desc: &ColumnDescPtr,
-    page: Page,
-    dict_match: &DictMatch,
-    dict_len: u32,
-    null_matches: bool,
-    page_selection: Option<RowSelection>,
-) -> Result<BooleanArray> {
-    if !matches!(
-        page.encoding(),
-        Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
-    ) {
-        return Err(general_err!(
-            "Expected dictionary-encoded data page, got {}",
-            page.encoding()
-        ));
-    }
-
-    let page_rows = page.num_values() as usize;
-    let selected_rows = page_selection
-        .as_ref()
-        .map(|s| s.row_count())
-        .unwrap_or(page_rows);
-    if selected_rows == 0 {
-        return Ok(BooleanArray::new(BooleanBuffer::new_unset(0), None));
-    }
-
-    // All-null DataPageV2 may have an empty value payload; short-circuit in O(1).
-    if let Page::DataPageV2 {
-        num_values,
-        num_nulls,
-        ..
-    } = &page
-        && num_nulls == num_values
-    {
-        let buf = if null_matches {
-            BooleanBuffer::new_set(selected_rows)
-        } else {
-            BooleanBuffer::new_unset(selected_rows)
-        };
-        return Ok(BooleanArray::new(buf, None));
-    }
-
-    // O(1) short-circuits skipping both definition levels and RLE indices.
-    if matches!(dict_match, DictMatch::None) && !null_matches {
-        return Ok(BooleanArray::new(
-            BooleanBuffer::new_unset(selected_rows),
-            None,
-        ));
-    }
-    if matches!(dict_match, DictMatch::All) && (null_matches || col_desc.max_def_level() == 0) {
-        return Ok(BooleanArray::new(
-            BooleanBuffer::new_set(selected_rows),
-            None,
-        ));
-    }
-
-    let max_def_level = col_desc.max_def_level();
-    let (def_levels_data, value_data) = split_data_page(page, max_def_level)?;
-
-    let mut def_decoder = match def_levels_data {
-        Some((def_encoding, def_bytes)) => {
-            let mut dec = DefinitionLevelBufferDecoder::new(max_def_level, max_def_level == 1);
-            dec.set_data(def_encoding, def_bytes)?;
-            Some(dec)
-        }
-        None => None,
-    };
-
-    let need_rle = !matches!(dict_match, DictMatch::All);
-    let mut rle_decoder: Option<RleDecoder> = None;
-    let mut rle_scratch = [0u32; 1024];
-    let mut def_buf = def_decoder
-        .is_some()
-        .then(|| DefinitionLevelBuffer::new(col_desc, max_def_level == 1));
-    let mut non_null_out = BooleanBufferBuilder::new(0);
-    let mut out = BooleanBufferBuilder::new(selected_rows);
-
-    let eval_selector = |selector: RowSelector,
-                         def_decoder: &mut Option<DefinitionLevelBufferDecoder>,
-                         def_buf: &mut Option<DefinitionLevelBuffer>,
-                         rle_decoder: &mut Option<RleDecoder>,
-                         rle_scratch: &mut [u32; 1024],
-                         non_null_out: &mut BooleanBufferBuilder,
-                         out: &mut BooleanBufferBuilder|
-     -> Result<()> {
-        if selector.row_count == 0 {
-            return Ok(());
-        }
-        if selector.skip {
-            let non_nulls = match def_decoder.as_mut() {
-                Some(dec) => {
-                    let (vals, levels) = dec.skip_def_levels(selector.row_count)?;
-                    if levels != selector.row_count {
-                        return Err(general_err!(
-                            "Expected to skip {} definition levels, skipped {levels}",
-                            selector.row_count
-                        ));
-                    }
-                    vals
-                }
-                None => selector.row_count,
-            };
-            if need_rle && non_nulls > 0 {
-                let rle = get_or_init_rle(rle_decoder, &value_data)?;
-                if rle.skip(non_nulls)? != non_nulls {
-                    return Err(general_err!("Truncated dictionary indices while skipping"));
-                }
-            }
-            return Ok(());
-        }
-
-        match def_decoder.as_mut() {
-            None => {
-                let rle = get_or_init_rle(rle_decoder, &value_data)?;
-                eval_rle_into(
-                    rle,
-                    selector.row_count,
-                    rle_scratch,
-                    dict_len,
-                    dict_match,
-                    out,
-                )
-            }
-            Some(dec) => {
-                let def_buf = def_buf.as_mut().unwrap();
-                let (non_nulls, levels) = dec.read_def_levels(def_buf, selector.row_count)?;
-                if levels != selector.row_count {
-                    return Err(general_err!(
-                        "Expected to read {} definition levels, read {levels}",
-                        selector.row_count
-                    ));
-                }
-                let bitmask = def_buf.consume_bitmask();
-                // Drain nested def levels if Full mode is active so buffer stays bounded.
-                let _ = def_buf.consume_levels();
-                match (need_rle, bitmask) {
-                    (false, None) => {
-                        out.append_n(selector.row_count, true);
-                        Ok(())
-                    }
-                    (false, Some(mask)) => {
-                        out.append_buffer(&BooleanBuffer::new(mask, 0, selector.row_count));
-                        Ok(())
-                    }
-                    (true, None) => {
-                        let rle = get_or_init_rle(rle_decoder, &value_data)?;
-                        eval_rle_into(rle, non_nulls, rle_scratch, dict_len, dict_match, out)
-                    }
-                    (true, Some(mask)) => {
-                        if non_nulls == 0 {
-                            out.append_n(selector.row_count, null_matches);
-                            return Ok(());
-                        }
-                        if non_nulls == selector.row_count {
-                            let rle = get_or_init_rle(rle_decoder, &value_data)?;
-                            return eval_rle_into(
-                                rle,
-                                non_nulls,
-                                rle_scratch,
-                                dict_len,
-                                dict_match,
-                                out,
-                            );
-                        }
-                        let valid = BooleanBuffer::new(mask, 0, selector.row_count);
-                        let rle = get_or_init_rle(rle_decoder, &value_data)?;
-                        non_null_out.truncate(0);
-                        eval_rle_into(
-                            rle,
-                            non_nulls,
-                            rle_scratch,
-                            dict_len,
-                            dict_match,
-                            non_null_out,
-                        )?;
-                        let non_null_slice = non_null_out.as_slice();
-                        let mut prev_end = 0usize;
-                        let mut value_idx = 0usize;
-                        for (start, end) in valid.set_slices() {
-                            if start > prev_end {
-                                out.append_n(start - prev_end, null_matches);
-                            }
-                            let run_len = end - start;
-                            out.append_packed_range(value_idx..value_idx + run_len, non_null_slice);
-                            value_idx += run_len;
-                            prev_end = end;
-                        }
-                        if prev_end < selector.row_count {
-                            out.append_n(selector.row_count - prev_end, null_matches);
-                        }
-                        Ok(())
-                    }
-                }
-            }
-        }
-    };
-
-    match page_selection.as_ref() {
-        None => eval_selector(
-            RowSelector::select(page_rows),
-            &mut def_decoder,
-            &mut def_buf,
-            &mut rle_decoder,
-            &mut rle_scratch,
-            &mut non_null_out,
-            &mut out,
-        )?,
-        Some(sel) if sel.as_mask().is_some() => {
-            for selector in MaskRunIter::new(sel.as_mask().unwrap()) {
-                if out.len() == selected_rows {
-                    break;
-                }
-                eval_selector(
-                    selector,
-                    &mut def_decoder,
-                    &mut def_buf,
-                    &mut rle_decoder,
-                    &mut rle_scratch,
-                    &mut non_null_out,
-                    &mut out,
-                )?;
-            }
-        }
-        Some(sel) => {
-            for &selector in sel.iter() {
-                if out.len() == selected_rows {
-                    break;
-                }
-                eval_selector(
-                    selector,
-                    &mut def_decoder,
-                    &mut def_buf,
-                    &mut rle_decoder,
-                    &mut rle_scratch,
-                    &mut non_null_out,
-                    &mut out,
-                )?;
-            }
-        }
-    }
-
-    Ok(BooleanArray::new(out.finish(), None))
 }
 
 fn get_or_init_rle<'a>(
@@ -1159,58 +1484,6 @@ fn eval_rle_into(
     Ok(())
 }
 
-fn split_data_page(page: Page, max_def_level: i16) -> Result<(Option<(Encoding, Bytes)>, Bytes)> {
-    match page {
-        Page::DataPage {
-            buf,
-            num_values,
-            def_level_encoding,
-            ..
-        } => {
-            let mut offset = 0usize;
-            let def_levels = if max_def_level > 0 {
-                let (bytes_read, level_data) =
-                    parse_v1_level(max_def_level, num_values, def_level_encoding, buf.clone())?;
-                offset += bytes_read;
-                Some((def_level_encoding, level_data))
-            } else {
-                None
-            };
-            Ok((def_levels, buf.slice(offset..)))
-        }
-        Page::DataPageV2 {
-            buf,
-            num_values,
-            num_nulls,
-            def_levels_byte_len,
-            rep_levels_byte_len,
-            ..
-        } => {
-            if num_nulls > num_values {
-                return Err(general_err!(
-                    "more nulls than values in page, contained {num_values} values and {num_nulls} nulls"
-                ));
-            }
-            let rep_len = rep_levels_byte_len as usize;
-            let def_end = rep_len
-                .checked_add(def_levels_byte_len as usize)
-                .ok_or_else(|| general_err!("data page v2 level length overflow"))?;
-            if def_end > buf.len() {
-                return Err(eof_err!(
-                    "data page v2 truncated: level end {def_end} > buffer len {}",
-                    buf.len()
-                ));
-            }
-            let def_levels =
-                (max_def_level > 0).then(|| (Encoding::RLE, buf.slice(rep_len..def_end)));
-            Ok((def_levels, buf.slice(def_end..)))
-        }
-        Page::DictionaryPage { .. } => {
-            Err(general_err!("unexpected dictionary page in data page path"))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1225,8 +1498,9 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
     use arrow_array::{
-        ArrayRef, FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array, Int32Array,
-        Int64Array, RecordBatch, Scalar, StringArray, new_null_array,
+        ArrayRef, Date32Array, FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array,
+        Int8Array, Int32Array, Int64Array, RecordBatch, Scalar, StringArray, StringViewArray,
+        TimestampMicrosecondArray, UInt32Array, new_null_array,
     };
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
@@ -1313,7 +1587,7 @@ mod tests {
     fn panic_on_eval(projection: ProjectionMask, expr: PushdownExpr) -> Box<dyn ArrowPredicate> {
         Box::new(
             ArrowPredicateFn::new(projection, |_| {
-                panic!("ArrowPredicate::evaluate should not be called for dictionary pushdown")
+                panic!("ArrowPredicate::evaluate should not be called for encoded pushdown")
             })
             .with_pushdown_expr(expr),
         )
@@ -1371,15 +1645,17 @@ mod tests {
                 let expr = eq_str(needle);
                 for policy in [RowSelectionPolicy::Selectors, RowSelectionPolicy::Mask] {
                     for use_push in [false, true] {
-                        let actual = read_ids(
-                            data.clone(),
-                            RowFilter::new(vec![panic_on_eval(mask.clone(), expr.clone())]),
-                            None,
-                            None,
-                            policy,
-                            use_push,
+                        assert_eq!(
+                            read_ids(
+                                data.clone(),
+                                RowFilter::new(vec![panic_on_eval(mask.clone(), expr.clone())]),
+                                None,
+                                None,
+                                policy,
+                                use_push,
+                            ),
+                            expected
                         );
-                        assert_eq!(actual, expected);
                     }
                 }
             }
@@ -1387,7 +1663,7 @@ mod tests {
     }
 
     #[test]
-    fn dict_pushdown_all_physical_types_and_float_edge_cases() {
+    fn dict_pushdown_all_physical_types_and_float_total_order() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("c_i32", DataType::Int32, true),
@@ -1460,140 +1736,149 @@ mod tests {
         )
         .unwrap();
 
-        let data = write_parquet(
-            &batch,
-            WriterProperties::builder()
-                .set_dictionary_enabled(true)
-                .build(),
-        );
-        let meta = ParquetRecordBatchReaderBuilder::try_new(data.clone())
-            .unwrap()
-            .metadata()
-            .clone();
-        let ps = meta.file_metadata().schema_descr();
-
-        let cases: Vec<(usize, PushdownExpr, Vec<Option<i32>>)> = vec![
-            (
-                1,
-                eq_i32(20),
-                c_i32
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| (*v == Some(20)).then_some(Some(i as i32)))
-                    .collect(),
-            ),
-            (
-                1,
-                PushdownExpr::eq(Scalar::new(new_null_array(&DataType::Int32, 1))),
-                vec![],
-            ),
-            (
-                2,
-                eq_i64(2000),
-                c_i64
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| (*v == Some(2000)).then_some(Some(i as i32)))
-                    .collect(),
-            ),
-            (
-                3,
-                PushdownExpr::eq(Scalar::new(
-                    Arc::new(Float32Array::from(vec![0.0_f32])) as ArrayRef
-                )),
-                c_f32
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| {
-                        v.is_some_and(|x| x.to_bits() == 0.0_f32.to_bits())
-                            .then_some(Some(i as i32))
-                    })
-                    .collect(),
-            ),
-            (
-                3,
-                PushdownExpr::eq(Scalar::new(
-                    Arc::new(Float32Array::from(vec![f32::NAN])) as ArrayRef
-                )),
-                c_f32
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| {
-                        v.is_some_and(|x| x.to_bits() == f32::NAN.to_bits())
-                            .then_some(Some(i as i32))
-                    })
-                    .collect(),
-            ),
-            (
-                4,
-                PushdownExpr::eq(Scalar::new(
-                    Arc::new(Float64Array::from(vec![-0.0_f64])) as ArrayRef
-                )),
-                c_f64
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| {
-                        v.is_some_and(|x| x.to_bits() == (-0.0_f64).to_bits())
-                            .then_some(Some(i as i32))
-                    })
-                    .collect(),
-            ),
-            (
-                5,
-                PushdownExpr::eq(Scalar::new(Arc::new(
-                    FixedSizeBinaryArray::try_from_iter([b"bbbb".as_slice()].into_iter()).unwrap(),
-                ) as ArrayRef)),
-                flba_vals
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| (*v == Some(*b"bbbb")).then_some(Some(i as i32)))
-                    .collect(),
-            ),
-            (
-                6,
-                PushdownExpr::eq(Scalar::new(
-                    Arc::new(Float16Array::from(vec![f16::ZERO])) as ArrayRef
-                )),
-                c_f16
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| {
-                        v.is_some_and(|x| x.to_bits() == f16::ZERO.to_bits())
-                            .then_some(Some(i as i32))
-                    })
-                    .collect(),
-            ),
-            (
-                6,
-                PushdownExpr::eq(Scalar::new(
-                    Arc::new(Float16Array::from(vec![f16::NAN])) as ArrayRef
-                )),
-                c_f16
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, v)| {
-                        v.is_some_and(|x| x.to_bits() == f16::NAN.to_bits())
-                            .then_some(Some(i as i32))
-                    })
-                    .collect(),
-            ),
-        ];
-
-        for (col, expr, expected) in cases {
-            let actual = read_ids(
-                data.clone(),
-                RowFilter::new(vec![panic_on_eval(ProjectionMask::leaves(ps, [col]), expr)]),
-                None,
-                None,
-                RowSelectionPolicy::Selectors,
-                false,
+        for dict_enabled in [true, false] {
+            let data = write_parquet(
+                &batch,
+                WriterProperties::builder()
+                    .set_dictionary_enabled(dict_enabled)
+                    .build(),
             );
-            assert_eq!(actual, expected);
+            let meta = ParquetRecordBatchReaderBuilder::try_new(data.clone())
+                .unwrap()
+                .metadata()
+                .clone();
+            let ps = meta.file_metadata().schema_descr();
+
+            let cases: Vec<(usize, PushdownExpr, Vec<Option<i32>>)> = vec![
+                (
+                    1,
+                    eq_i32(20),
+                    c_i32
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| (*v == Some(20)).then_some(Some(i as i32)))
+                        .collect(),
+                ),
+                (
+                    1,
+                    PushdownExpr::eq(Scalar::new(new_null_array(&DataType::Int32, 1))),
+                    vec![],
+                ),
+                (
+                    2,
+                    eq_i64(2000),
+                    c_i64
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| (*v == Some(2000)).then_some(Some(i as i32)))
+                        .collect(),
+                ),
+                (
+                    3,
+                    PushdownExpr::eq(Scalar::new(
+                        Arc::new(Float32Array::from(vec![0.0_f32])) as ArrayRef
+                    )),
+                    c_f32
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| {
+                            v.is_some_and(|x| x.to_bits() == 0.0_f32.to_bits())
+                                .then_some(Some(i as i32))
+                        })
+                        .collect(),
+                ),
+                (
+                    3,
+                    PushdownExpr::eq(Scalar::new(
+                        Arc::new(Float32Array::from(vec![f32::NAN])) as ArrayRef
+                    )),
+                    c_f32
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| {
+                            v.is_some_and(|x| x.to_bits() == f32::NAN.to_bits())
+                                .then_some(Some(i as i32))
+                        })
+                        .collect(),
+                ),
+                (
+                    4,
+                    PushdownExpr::eq(Scalar::new(
+                        Arc::new(Float64Array::from(vec![-0.0_f64])) as ArrayRef
+                    )),
+                    c_f64
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| {
+                            v.is_some_and(|x| x.to_bits() == (-0.0_f64).to_bits())
+                                .then_some(Some(i as i32))
+                        })
+                        .collect(),
+                ),
+                (
+                    5,
+                    PushdownExpr::eq(Scalar::new(Arc::new(
+                        FixedSizeBinaryArray::try_from_iter([b"bbbb".as_slice()].into_iter())
+                            .unwrap(),
+                    ) as ArrayRef)),
+                    flba_vals
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| (*v == Some(*b"bbbb")).then_some(Some(i as i32)))
+                        .collect(),
+                ),
+                (
+                    6,
+                    PushdownExpr::eq(Scalar::new(
+                        Arc::new(Float16Array::from(vec![f16::ZERO])) as ArrayRef
+                    )),
+                    c_f16
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| {
+                            v.is_some_and(|x| x.to_bits() == f16::ZERO.to_bits())
+                                .then_some(Some(i as i32))
+                        })
+                        .collect(),
+                ),
+                (
+                    6,
+                    PushdownExpr::eq(Scalar::new(
+                        Arc::new(Float16Array::from(vec![f16::NAN])) as ArrayRef
+                    )),
+                    c_f16
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| {
+                            v.is_some_and(|x| x.to_bits() == f16::NAN.to_bits())
+                                .then_some(Some(i as i32))
+                        })
+                        .collect(),
+                ),
+            ];
+
+            for (col, expr, expected) in cases {
+                assert_eq!(
+                    read_ids(
+                        data.clone(),
+                        RowFilter::new(vec![panic_on_eval(
+                            ProjectionMask::leaves(ps, [col]),
+                            expr
+                        )]),
+                        None,
+                        None,
+                        RowSelectionPolicy::Selectors,
+                        false,
+                    ),
+                    expected,
+                    "dict_enabled={dict_enabled}, col={col}"
+                );
+            }
         }
     }
 
     #[test]
-    fn dict_pushdown_and_selection_limit_and_plain_fallback() {
+    fn dict_pushdown_and_selection_limit_and_demotion() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("a", DataType::Utf8, true),
@@ -1631,7 +1916,6 @@ mod tests {
         let mask_a = ProjectionMask::leaves(ps, [1]);
         let mask_b = ProjectionMask::leaves(ps, [2]);
 
-        // Cross-column AND + prior selection + limit (sync & push)
         let prior = RowSelection::from(vec![
             RowSelector::skip(40),
             RowSelector::select(160),
@@ -1721,11 +2005,15 @@ mod tests {
         );
         assert!(mismatch_calls.load(Ordering::Relaxed) > 0);
 
-        // Non-dictionary (PLAIN) file transparently falls back to ArrowPredicate::evaluate.
-        let plain_data = write_parquet(
+        // Unsupported encoding (DELTA_BYTE_ARRAY) cleanly falls back to ArrowPredicate::evaluate.
+        let delta_data = write_parquet(
             &batch,
             WriterProperties::builder()
                 .set_dictionary_enabled(false)
+                .set_column_encoding(
+                    crate::schema::types::ColumnPath::from("a"),
+                    Encoding::DELTA_BYTE_ARRAY,
+                )
                 .build(),
         );
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1743,7 +2031,7 @@ mod tests {
             .collect();
         assert_eq!(
             read_ids(
-                plain_data,
+                delta_data,
                 RowFilter::new(vec![Box::new(pred)]),
                 None,
                 None,
@@ -1756,36 +2044,7 @@ mod tests {
     }
 
     #[test]
-    fn dict_pushdown_rejects_non_dict_data_page() {
-        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
-        let batch =
-            RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2, 3]))]).unwrap();
-        let data = write_parquet(&batch, WriterProperties::builder().build());
-        let meta = ParquetRecordBatchReaderBuilder::try_new(data)
-            .unwrap()
-            .metadata()
-            .clone();
-        let col_desc = meta.file_metadata().schema_descr().column(0);
-        let plain_page = Page::DataPage {
-            buf: Bytes::from_static(&[1, 0, 0, 0]),
-            num_values: 1,
-            encoding: Encoding::PLAIN,
-            def_level_encoding: Encoding::RLE,
-            rep_level_encoding: Encoding::RLE,
-            statistics: None,
-        };
-        let err =
-            evaluate_dict_data_page(&col_desc, plain_page, &DictMatch::Single(0), 1, false, None)
-                .expect_err("expected non-dictionary data page error");
-        assert!(
-            err.to_string()
-                .contains("Expected dictionary-encoded data page")
-        );
-    }
-
-    #[test]
     fn dict_pushdown_handles_all_null_v1_v2_pages_and_zero_len_flba() {
-        // Page 0 has values (so dictionary is non-empty), page 1 is all nulls.
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("s", DataType::Utf8, true),
@@ -1830,7 +2089,6 @@ mod tests {
             );
         }
 
-        // FixedSizeBinary(0) / invalid type_length must return None / Err rather than panicking.
         let flba0_type = Arc::new(
             crate::schema::types::Type::primitive_type_builder(
                 "z",
@@ -1870,7 +2128,6 @@ mod tests {
 
     #[test]
     fn dict_pushdown_single_value_dict_and_sparse_offset_index() {
-        // Single-entry dictionary (DictMatch::All) with nulls must still exclude NULLs.
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("only", DataType::Utf8, true),
@@ -1894,8 +2151,6 @@ mod tests {
             .build();
         let data = write_parquet(&batch, props);
 
-        // Load with OffsetIndex enabled so push_decoder uses ColumnChunkData::Sparse
-        // and omits middle pages completely when prior_selection skips them.
         let options = crate::arrow::arrow_reader::ArrowReaderOptions::new()
             .with_page_index_policy(crate::file::metadata::PageIndexPolicy::Required);
         let meta = crate::arrow::arrow_reader::ArrowReaderMetadata::load(&data, options).unwrap();
@@ -1941,10 +2196,6 @@ mod tests {
 
     #[test]
     fn dict_pushdown_logical_types_and_fragmented_nullable_mask() {
-        use arrow_array::{
-            Date32Array, Int8Array, StringViewArray, TimestampMicrosecondArray, UInt32Array,
-        };
-
         let n = 200usize;
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
@@ -1994,7 +2245,6 @@ mod tests {
             .clone();
         let ps = meta.file_metadata().schema_descr();
 
-        // Fragmented alternating mask (exercises MaskRunIter + append_packed_range + trailing skip).
         let prior =
             RowSelection::from_boolean_buffer(BooleanBuffer::collect_bool(n, |i| i % 2 == 0));
 
@@ -2067,9 +2317,9 @@ mod tests {
     }
 
     #[test]
-    fn dict_pushdown_mixed_row_groups_with_projected_filter_column() {
-        // RG 0 is dictionary-encoded (low cardinality), RG 1 overflows to PLAIN.
-        // The filtered column is also projected in the output to exercise RowGroupCache.
+    fn dict_pushdown_mixed_dict_and_plain_overflow_natively() {
+        // RG 0 is dictionary-encoded, RG 1 overflows mid-chunk to PLAIN.
+        // FilterValueDecoder evaluates BOTH natively without calling ArrowPredicate::evaluate!
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("s", DataType::Utf8, true),
@@ -2109,6 +2359,7 @@ mod tests {
             .clone();
         assert!(is_all_dictionary_encoded(meta.row_group(0).column(1)));
         assert!(!is_all_dictionary_encoded(meta.row_group(1).column(1)));
+        assert!(is_supported_for_encoded_filter(meta.row_group(1).column(1)));
 
         let mask = ProjectionMask::leaves(meta.file_metadata().schema_descr(), [1]);
         let expected: Vec<_> = s_vals
@@ -2118,15 +2369,10 @@ mod tests {
             .collect();
 
         for use_push in [false, true] {
-            let pred = ArrowPredicateFn::new(mask.clone(), |batch| {
-                let col = batch.column(0).as_string::<i32>();
-                Ok(col.iter().map(|v| Some(v == Some("target"))).collect())
-            })
-            .with_pushdown_expr(eq_str("target"));
             assert_eq!(
                 read_ids(
                     data.clone(),
-                    RowFilter::new(vec![Box::new(pred)]),
+                    RowFilter::new(vec![panic_on_eval(mask.clone(), eq_str("target"))]),
                     None,
                     None,
                     RowSelectionPolicy::Auto { threshold: 32 },

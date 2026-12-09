@@ -9,7 +9,8 @@ mod stages;
 use crate::arrow::ProjectionMask;
 use crate::arrow::array_reader::{ArrayReaderBuilder, CacheOptions, RowGroupCache};
 use crate::arrow::arrow_reader::encoded_filter::{
-    bind_pushdown_expr, is_all_dictionary_encoded, resolve_leaf_arrow_type, single_leaf_column,
+    bind_pushdown_expr, is_supported_for_encoded_filter, resolve_leaf_arrow_type,
+    single_leaf_column,
 };
 use crate::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use crate::arrow::arrow_reader::selection::{LoadedRowRanges, RowSelectionStrategy};
@@ -584,7 +585,7 @@ impl RowGroupReaderBuilder {
                 if let Some(expr) = predicate.pushdown_expr()
                     && let Some(leaf_idx) =
                         single_leaf_column(predicate.projection(), parquet_schema)
-                    && is_all_dictionary_encoded(
+                    && is_supported_for_encoded_filter(
                         self.metadata.row_group(row_group_idx).column(leaf_idx),
                     )
                     && let Some(arrow_type) = resolve_leaf_arrow_type(
@@ -892,19 +893,21 @@ impl RowGroupReaderBuilder {
         let schema_descr = metadata.file_metadata().schema_descr();
         let mut cache_projection: Option<ProjectionMask> = None;
         for predicate in &filter.predicates {
-            // Encoded pushdown predicates that bind and execute on dictionary pages
-            // do not populate the Arrow predicate cache.
+            // Encoded pushdown predicates that bind and execute directly on encoded
+            // pages do not populate the Arrow predicate cache.
             if let Some(expr) = predicate.pushdown_expr()
                 && let Some(leaf_idx) = single_leaf_column(predicate.projection(), schema_descr)
             {
-                let all_dict = match row_group_idx {
-                    Some(rg) => is_all_dictionary_encoded(metadata.row_group(rg).column(leaf_idx)),
+                let supported = match row_group_idx {
+                    Some(rg) => {
+                        is_supported_for_encoded_filter(metadata.row_group(rg).column(leaf_idx))
+                    }
                     None => metadata
                         .row_groups()
                         .iter()
-                        .all(|rg| is_all_dictionary_encoded(rg.column(leaf_idx))),
+                        .all(|rg| is_supported_for_encoded_filter(rg.column(leaf_idx))),
                 };
-                if all_dict
+                if supported
                     && let Some(arrow_type) = resolve_leaf_arrow_type(
                         fields,
                         schema_descr.column(leaf_idx).as_ref(),

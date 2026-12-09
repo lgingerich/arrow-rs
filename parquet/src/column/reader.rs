@@ -691,6 +691,26 @@ where
             Ok(true)
         }
     }
+
+    /// Returns a shared reference to the underlying [`ColumnValueDecoder`].
+    #[cfg(feature = "arrow")]
+    pub(crate) fn values_decoder(&self) -> &V {
+        &self.values_decoder
+    }
+
+    /// Reads and installs the next page if it is a dictionary page.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn read_dictionary_if_next(&mut self) -> Result<()> {
+        if self.num_buffered_values == self.num_decoded_values
+            && self
+                .page_reader
+                .peek_next_page()?
+                .is_some_and(|meta| meta.is_dict)
+        {
+            self.read_dictionary_page()?;
+        }
+        Ok(())
+    }
 }
 
 /// Checks that a partial record can still be flushed into the caller's record budget.
@@ -709,7 +729,7 @@ fn check_partial_record_fits(records_read: usize, remaining_records: usize) -> R
     Ok(())
 }
 
-pub(crate) fn parse_v1_level(
+fn parse_v1_level(
     max_level: i16,
     num_buffered_values: u32,
     encoding: Encoding,

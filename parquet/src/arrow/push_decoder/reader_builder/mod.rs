@@ -579,7 +579,7 @@ impl RowGroupReaderBuilder {
                     .flatten();
 
                 let parquet_schema = self.metadata.file_metadata().schema_descr();
-                if let Some((leaf_idx, bound)) = try_bind_predicate(
+                if let Some(bound) = try_bind_predicate(
                     predicate,
                     parquet_schema,
                     self.fields.as_deref(),
@@ -587,7 +587,6 @@ impl RowGroupReaderBuilder {
                 ) {
                     plan_builder = plan_builder.with_encoded_predicate(
                         &row_group,
-                        leaf_idx,
                         &bound,
                         predicate_limit,
                         row_count,

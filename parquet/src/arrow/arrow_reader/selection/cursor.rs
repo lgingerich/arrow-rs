@@ -392,7 +392,6 @@ impl LoadedRowRanges {
             .map(|range| range.end)
     }
 
-    #[cfg(test)]
     pub(crate) fn ranges(&self) -> &[Range<usize>] {
         &self.0
     }

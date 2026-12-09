@@ -53,11 +53,6 @@ impl PushdownExpr {
         }
     }
 
-    /// Creates a comparison predicate (`column <op> value`).
-    pub fn compare(op: CompareOp, value: Scalar<ArrayRef>) -> Self {
-        Self::Compare { op, value }
-    }
-
     /// Creates a conjunction (`AND`) of predicates on the same column.
     pub fn and(exprs: Vec<PushdownExpr>) -> Self {
         Self::And(exprs)

@@ -1394,7 +1394,7 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
                     break;
                 }
 
-                if let Some((leaf_idx, bound)) = encoded_filter::try_bind_predicate(
+                if let Some(bound) = encoded_filter::try_bind_predicate(
                     predicate.as_ref(),
                     parquet_schema,
                     fields.as_deref(),
@@ -1402,7 +1402,6 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
                 ) {
                     plan_builder = plan_builder.with_encoded_predicate(
                         &reader,
-                        leaf_idx,
                         &bound,
                         None,
                         reader.num_rows(),

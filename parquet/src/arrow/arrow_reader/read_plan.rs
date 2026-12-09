@@ -6,7 +6,7 @@
 //! from a Parquet file
 
 use crate::arrow::array_reader::{ArrayReader, RowGroups};
-use crate::arrow::arrow_reader::encoded_filter::{BoundExpr, evaluate_encoded_predicate};
+use crate::arrow::arrow_reader::encoded_filter::{BoundPredicate, evaluate_encoded_predicate};
 use crate::arrow::arrow_reader::selection::{
     LoadedRowRanges, RowSelectionPolicy, RowSelectionStrategy,
 };
@@ -179,21 +179,8 @@ impl ReadPlanBuilder {
             total_rows,
         } = options;
 
-        // Target length for the concatenated filter output:
-        // - Prior selection ⇒ the reader yields that many rows; `and_then`
-        //   below requires the filter output to match.
-        // - No prior selection ⇒ the reader yields `total_rows`. We only
-        //   need to pad when `limit` may short-circuit the loop; otherwise
-        //   iteration naturally exhausts.
-        let expected_rows = match self.selection.as_ref() {
-            Some(s) => Some(s.row_count()),
-            None => limit.map(|_| total_rows),
-        };
-
         let reader = ParquetRecordBatchReader::new(array_reader, self.clone().build());
-        let mut filters = vec![];
-        let mut processed_rows: usize = 0;
-        let mut matched_rows: usize = 0;
+        let mut collector = FilterCollector::new(limit);
         for maybe_batch in reader {
             let maybe_batch = maybe_batch?;
             let input_rows = maybe_batch.num_rows();
@@ -212,43 +199,30 @@ impl ReadPlanBuilder {
                 _ => prep_null_mask_filter(&filter),
             };
 
-            processed_rows += input_rows;
-
-            match limit {
-                Some(limit) if limit - matched_rows <= filter.len() => {
-                    let truncated = filter.take_n_true(limit - matched_rows);
-                    matched_rows += truncated.true_count();
-                    filters.push(truncated);
-                    if matched_rows >= limit {
-                        break;
-                    }
-                }
-                _ => {
-                    matched_rows += filter.true_count();
-                    filters.push(filter);
-                }
+            if collector.push(filter) {
+                break;
             }
         }
 
-        Ok(self.apply_filter_results(filters, processed_rows, expected_rows))
+        Ok(collector.apply(self, total_rows))
     }
 
-    /// Evaluates a bound [`BoundExpr`] directly on dictionary-encoded Parquet pages.
+    /// Evaluates a bound [`BoundPredicate`] directly on dictionary-encoded Parquet pages.
     pub(crate) fn with_encoded_predicate(
         self,
         row_groups: &dyn RowGroups,
-        leaf_idx: usize,
-        expr: &BoundExpr,
+        predicate: &BoundPredicate,
         limit: Option<usize>,
         total_rows: usize,
     ) -> Result<Self> {
-        let expected_rows = match self.selection.as_ref() {
-            Some(s) => Some(s.row_count()),
-            None => limit.map(|_| total_rows),
-        };
-        let (filters, processed_rows) =
-            evaluate_encoded_predicate(row_groups, leaf_idx, expr, self.selection.as_ref(), limit)?;
-        Ok(self.apply_filter_results(filters, processed_rows, expected_rows))
+        let collector = evaluate_encoded_predicate(
+            row_groups,
+            predicate,
+            self.selection.as_ref(),
+            self.loaded_row_ranges.as_deref(),
+            limit,
+        )?;
+        Ok(collector.apply(self, total_rows))
     }
 
     fn apply_filter_results(
@@ -318,6 +292,61 @@ impl ReadPlanBuilder {
             batch_size,
             row_selection_cursor,
         }
+    }
+}
+
+/// Accumulates per-batch boolean filter outputs, enforcing an optional match limit.
+pub(crate) struct FilterCollector {
+    filters: Vec<BooleanArray>,
+    processed_rows: usize,
+    matched_rows: usize,
+    limit: Option<usize>,
+}
+
+impl FilterCollector {
+    pub(crate) fn new(limit: Option<usize>) -> Self {
+        Self {
+            filters: Vec::new(),
+            processed_rows: 0,
+            matched_rows: 0,
+            limit,
+        }
+    }
+
+    pub(crate) fn limit_reached(&self) -> bool {
+        self.limit.is_some_and(|lim| self.matched_rows >= lim)
+    }
+
+    /// Appends a non-null filter batch, truncating to `limit` if needed.
+    /// Returns `true` when the match limit has been reached.
+    pub(crate) fn push(&mut self, filter: BooleanArray) -> bool {
+        self.processed_rows += filter.len();
+        match self.limit {
+            Some(lim) if lim - self.matched_rows <= filter.len() => {
+                let truncated = filter.take_n_true(lim - self.matched_rows);
+                self.matched_rows += truncated.true_count();
+                self.filters.push(truncated);
+                self.matched_rows >= lim
+            }
+            _ => {
+                self.matched_rows += filter.true_count();
+                self.filters.push(filter);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn apply(self, plan_builder: ReadPlanBuilder, total_rows: usize) -> ReadPlanBuilder {
+        // Target length for the concatenated filter output:
+        // - Prior selection ⇒ the reader yields that many rows; `and_then`
+        //   requires the filter output to match.
+        // - No prior selection ⇒ the reader yields `total_rows`. We only
+        //   need to pad when `limit` may short-circuit the loop.
+        let expected_rows = match plan_builder.selection.as_ref() {
+            Some(s) => Some(s.row_count()),
+            None => self.limit.map(|_| total_rows),
+        };
+        plan_builder.apply_filter_results(self.filters, self.processed_rows, expected_rows)
     }
 }
 

@@ -1490,11 +1490,13 @@ mod tests {
     use crate::DecodeResult;
     use crate::arrow::ArrowWriter;
     use crate::arrow::arrow_reader::{
-        ArrowPredicate, ArrowPredicateFn, ParquetRecordBatchReaderBuilder, RowFilter,
-        RowSelectionPolicy,
+        ArrowPredicate, ArrowPredicateFn, ArrowReaderMetadata, ArrowReaderOptions,
+        ParquetRecordBatchReaderBuilder, RowFilter, RowSelectionPolicy,
     };
     use crate::arrow::push_decoder::ParquetPushDecoderBuilder;
+    use crate::file::metadata::PageIndexPolicy;
     use crate::file::properties::{WriterProperties, WriterVersion};
+    use crate::schema::types::{ColumnPath, Type};
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
     use arrow_array::{
@@ -1536,9 +1538,7 @@ mod tests {
             }
             b.build().unwrap().map(|r| r.unwrap()).collect::<Vec<_>>()
         } else {
-            let meta =
-                crate::arrow::arrow_reader::ArrowReaderMetadata::load(&data, Default::default())
-                    .unwrap();
+            let meta = ArrowReaderMetadata::load(&data, Default::default()).unwrap();
             let mut b = ParquetPushDecoderBuilder::new_with_metadata(meta)
                 .with_batch_size(64)
                 .with_row_filter(filter)
@@ -1572,16 +1572,20 @@ mod tests {
             .collect()
     }
 
+    fn eq_arr(arr: impl Array + 'static) -> PushdownExpr {
+        PushdownExpr::eq(Scalar::new(Arc::new(arr) as ArrayRef))
+    }
+
     fn eq_str(s: &str) -> PushdownExpr {
-        PushdownExpr::eq(Scalar::new(Arc::new(StringArray::from(vec![s])) as ArrayRef))
+        eq_arr(StringArray::from(vec![s]))
     }
 
     fn eq_i32(v: i32) -> PushdownExpr {
-        PushdownExpr::eq(Scalar::new(Arc::new(Int32Array::from(vec![v])) as ArrayRef))
+        eq_arr(Int32Array::from(vec![v]))
     }
 
     fn eq_i64(v: i64) -> PushdownExpr {
-        PushdownExpr::eq(Scalar::new(Arc::new(Int64Array::from(vec![v])) as ArrayRef))
+        eq_arr(Int64Array::from(vec![v]))
     }
 
     fn panic_on_eval(projection: ProjectionMask, expr: PushdownExpr) -> Box<dyn ArrowPredicate> {
@@ -1593,62 +1597,52 @@ mod tests {
         )
     }
 
+    fn ids_where(n: usize, mut f: impl FnMut(usize) -> bool) -> Vec<Option<i32>> {
+        (0..n).filter(|&i| f(i)).map(|i| Some(i as i32)).collect()
+    }
+
     #[test]
-    fn dict_pushdown_bypasses_evaluate_sync_and_push() {
+    fn dict_pushdown_sync_push_v1_v2_and_all_null_pages() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("tag", DataType::Utf8, true),
         ]));
-        let tags: Vec<Option<&str>> = (0..500)
-            .map(|i| {
-                [
-                    None,
-                    Some("alpha"),
-                    Some("beta"),
-                    Some("gamma"),
-                    Some("delta"),
-                ][i % 5]
-            })
+        let mut tags: Vec<Option<&str>> = (0..400)
+            .map(|i| [None, Some("alpha"), Some("beta"), Some("gamma")][i % 4])
             .collect();
+        tags.extend(std::iter::repeat_n(None, 200)); // trailing all-null page
         let batch = RecordBatch::try_new(
             schema,
             vec![
-                Arc::new(Int32Array::from((0..500).collect::<Vec<_>>())) as ArrayRef,
-                Arc::new(StringArray::from(tags)) as ArrayRef,
+                Arc::new(Int32Array::from((0..600).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(tags.clone())),
             ],
         )
         .unwrap();
 
         for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
-            let props = WriterProperties::builder()
-                .set_writer_version(version)
-                .set_dictionary_enabled(true)
-                .set_max_row_group_row_count(Some(200))
-                .build();
-            let data = write_parquet(&batch, props);
-            let meta = ParquetRecordBatchReaderBuilder::try_new(data.clone())
-                .unwrap()
-                .metadata()
-                .clone();
-            let mask = ProjectionMask::leaves(meta.file_metadata().schema_descr(), [1]);
+            let data = write_parquet(
+                &batch,
+                WriterProperties::builder()
+                    .set_writer_version(version)
+                    .set_dictionary_enabled(true)
+                    .set_data_page_row_count_limit(200)
+                    .set_max_row_group_row_count(Some(400))
+                    .build(),
+            );
+            let meta = ArrowReaderMetadata::load(&data, Default::default()).unwrap();
+            let mask = ProjectionMask::leaves(meta.parquet_schema(), [1]);
 
             for (needle, expected) in [
-                (
-                    "beta",
-                    (0..500)
-                        .filter(|i| i % 5 == 2)
-                        .map(Some)
-                        .collect::<Vec<_>>(),
-                ),
+                ("beta", ids_where(600, |i| tags[i] == Some("beta"))),
                 ("not_present", vec![]),
             ] {
-                let expr = eq_str(needle);
                 for policy in [RowSelectionPolicy::Selectors, RowSelectionPolicy::Mask] {
                     for use_push in [false, true] {
                         assert_eq!(
                             read_ids(
                                 data.clone(),
-                                RowFilter::new(vec![panic_on_eval(mask.clone(), expr.clone())]),
+                                RowFilter::new(vec![panic_on_eval(mask.clone(), eq_str(needle))]),
                                 None,
                                 None,
                                 policy,
@@ -1663,44 +1657,22 @@ mod tests {
     }
 
     #[test]
-    fn dict_pushdown_all_physical_types_and_float_total_order() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new("c_i32", DataType::Int32, true),
-            Field::new("c_i64", DataType::Int64, true),
-            Field::new("c_f32", DataType::Float32, true),
-            Field::new("c_f64", DataType::Float64, true),
-            Field::new("c_flba", DataType::FixedSizeBinary(4), true),
-            Field::new("c_f16", DataType::Float16, true),
-        ]));
-        let n = 300usize;
+    fn dict_pushdown_physical_and_logical_types_with_float_total_order() {
+        let n = 200usize;
         let c_i32: Vec<_> = (0..n)
-            .map(|i| (i % 7 != 0).then_some((i % 4) as i32 * 10))
+            .map(|i| (i % 5 != 0).then_some((i % 3) as i32 * 10))
             .collect();
         let c_i64: Vec<_> = (0..n)
             .map(|i| (i % 6 != 0).then_some((i % 3) as i64 * 1000))
             .collect();
         let c_f32: Vec<_> = (0..n)
-            .map(|i| {
-                [
-                    None,
-                    Some(-0.0_f32),
-                    Some(0.0_f32),
-                    Some(f32::NAN),
-                    Some(1.5),
-                ][i % 5]
-            })
+            .map(|i| [None, Some(-0.0_f32), Some(0.0_f32), Some(f32::NAN)][i % 4])
             .collect();
         let c_f64: Vec<_> = (0..n)
-            .map(|i| {
-                [
-                    None,
-                    Some(-0.0_f64),
-                    Some(0.0_f64),
-                    Some(f64::NAN),
-                    Some(2.5),
-                ][i % 5]
-            })
+            .map(|i| [None, Some(-0.0_f64), Some(0.0_f64), Some(f64::NAN)][i % 4])
+            .collect();
+        let c_f16: Vec<_> = (0..n)
+            .map(|i| [None, Some(f16::NEG_ZERO), Some(f16::ZERO), Some(f16::NAN)][i % 4])
             .collect();
         let flba_vals: Vec<_> = (0..n)
             .map(|i| [None, Some(*b"aaaa"), Some(*b"bbbb")][i % 3])
@@ -1710,18 +1682,40 @@ mod tests {
             4,
         )
         .unwrap();
-        let c_f16: Vec<_> = (0..n)
-            .map(|i| {
-                [
-                    None,
-                    Some(f16::NEG_ZERO),
-                    Some(f16::ZERO),
-                    Some(f16::NAN),
-                    Some(f16::from_f32(1.5)),
-                ][i % 5]
-            })
+        let c_i8: Vec<_> = (0..n)
+            .map(|i| [None, Some(-1i8), Some(127i8)][i % 3])
+            .collect();
+        let c_u32: Vec<_> = (0..n)
+            .map(|i| [None, Some(0u32), Some(u32::MAX)][i % 3])
+            .collect();
+        let c_d32: Vec<_> = (0..n)
+            .map(|i| [None, Some(100), Some(200)][i % 3])
+            .collect();
+        let c_ts: Vec<_> = (0..n)
+            .map(|i| [None, Some(1_000_000i64), Some(2_000_000i64)][i % 3])
+            .collect();
+        let c_sv: Vec<_> = (0..n)
+            .map(|i| [None, Some("hit"), Some("miss")][i % 3])
             .collect();
 
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("c_i32", DataType::Int32, true),
+            Field::new("c_i64", DataType::Int64, true),
+            Field::new("c_f32", DataType::Float32, true),
+            Field::new("c_f64", DataType::Float64, true),
+            Field::new("c_f16", DataType::Float16, true),
+            Field::new("c_flba", DataType::FixedSizeBinary(4), true),
+            Field::new("c_i8", DataType::Int8, true),
+            Field::new("c_u32", DataType::UInt32, true),
+            Field::new("c_d32", DataType::Date32, true),
+            Field::new(
+                "c_ts",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                true,
+            ),
+            Field::new("c_sv", DataType::Utf8View, true),
+        ]));
         let batch = RecordBatch::try_new(
             schema,
             vec![
@@ -1730,11 +1724,19 @@ mod tests {
                 Arc::new(Int64Array::from(c_i64.clone())),
                 Arc::new(Float32Array::from(c_f32.clone())),
                 Arc::new(Float64Array::from(c_f64.clone())),
-                Arc::new(c_flba),
                 Arc::new(Float16Array::from(c_f16.clone())),
+                Arc::new(c_flba),
+                Arc::new(Int8Array::from(c_i8.clone())),
+                Arc::new(UInt32Array::from(c_u32.clone())),
+                Arc::new(Date32Array::from(c_d32.clone())),
+                Arc::new(TimestampMicrosecondArray::from(c_ts.clone())),
+                Arc::new(StringViewArray::from(c_sv.clone())),
             ],
         )
         .unwrap();
+
+        let prior =
+            RowSelection::from_boolean_buffer(BooleanBuffer::collect_bool(n, |i| i % 2 == 0));
 
         for dict_enabled in [true, false] {
             let data = write_parquet(
@@ -1743,21 +1745,14 @@ mod tests {
                     .set_dictionary_enabled(dict_enabled)
                     .build(),
             );
-            let meta = ParquetRecordBatchReaderBuilder::try_new(data.clone())
-                .unwrap()
-                .metadata()
-                .clone();
-            let ps = meta.file_metadata().schema_descr();
+            let meta = ArrowReaderMetadata::load(&data, Default::default()).unwrap();
+            let ps = meta.parquet_schema();
 
             let cases: Vec<(usize, PushdownExpr, Vec<Option<i32>>)> = vec![
                 (
                     1,
                     eq_i32(20),
-                    c_i32
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, v)| (*v == Some(20)).then_some(Some(i as i32)))
-                        .collect(),
+                    ids_where(n, |i| i % 2 == 0 && c_i32[i] == Some(20)),
                 ),
                 (
                     1,
@@ -1767,93 +1762,68 @@ mod tests {
                 (
                     2,
                     eq_i64(2000),
-                    c_i64
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, v)| (*v == Some(2000)).then_some(Some(i as i32)))
-                        .collect(),
+                    ids_where(n, |i| i % 2 == 0 && c_i64[i] == Some(2000)),
                 ),
                 (
                     3,
-                    PushdownExpr::eq(Scalar::new(
-                        Arc::new(Float32Array::from(vec![0.0_f32])) as ArrayRef
-                    )),
-                    c_f32
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, v)| {
-                            v.is_some_and(|x| x.to_bits() == 0.0_f32.to_bits())
-                                .then_some(Some(i as i32))
-                        })
-                        .collect(),
+                    eq_arr(Float32Array::from(vec![0.0_f32])),
+                    ids_where(n, |i| {
+                        i % 2 == 0 && c_f32[i].is_some_and(|x| x.to_bits() == 0.0_f32.to_bits())
+                    }),
                 ),
                 (
                     3,
-                    PushdownExpr::eq(Scalar::new(
-                        Arc::new(Float32Array::from(vec![f32::NAN])) as ArrayRef
-                    )),
-                    c_f32
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, v)| {
-                            v.is_some_and(|x| x.to_bits() == f32::NAN.to_bits())
-                                .then_some(Some(i as i32))
-                        })
-                        .collect(),
+                    eq_arr(Float32Array::from(vec![f32::NAN])),
+                    ids_where(n, |i| {
+                        i % 2 == 0 && c_f32[i].is_some_and(|x| x.to_bits() == f32::NAN.to_bits())
+                    }),
                 ),
                 (
                     4,
-                    PushdownExpr::eq(Scalar::new(
-                        Arc::new(Float64Array::from(vec![-0.0_f64])) as ArrayRef
-                    )),
-                    c_f64
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, v)| {
-                            v.is_some_and(|x| x.to_bits() == (-0.0_f64).to_bits())
-                                .then_some(Some(i as i32))
-                        })
-                        .collect(),
+                    eq_arr(Float64Array::from(vec![-0.0_f64])),
+                    ids_where(n, |i| {
+                        i % 2 == 0 && c_f64[i].is_some_and(|x| x.to_bits() == (-0.0_f64).to_bits())
+                    }),
                 ),
                 (
                     5,
-                    PushdownExpr::eq(Scalar::new(Arc::new(
+                    eq_arr(Float16Array::from(vec![f16::NAN])),
+                    ids_where(n, |i| {
+                        i % 2 == 0 && c_f16[i].is_some_and(|x| x.to_bits() == f16::NAN.to_bits())
+                    }),
+                ),
+                (
+                    6,
+                    eq_arr(
                         FixedSizeBinaryArray::try_from_iter([b"bbbb".as_slice()].into_iter())
                             .unwrap(),
-                    ) as ArrayRef)),
-                    flba_vals
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, v)| (*v == Some(*b"bbbb")).then_some(Some(i as i32)))
-                        .collect(),
+                    ),
+                    ids_where(n, |i| i % 2 == 0 && flba_vals[i] == Some(*b"bbbb")),
                 ),
                 (
-                    6,
-                    PushdownExpr::eq(Scalar::new(
-                        Arc::new(Float16Array::from(vec![f16::ZERO])) as ArrayRef
-                    )),
-                    c_f16
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, v)| {
-                            v.is_some_and(|x| x.to_bits() == f16::ZERO.to_bits())
-                                .then_some(Some(i as i32))
-                        })
-                        .collect(),
+                    7,
+                    eq_arr(Int8Array::from(vec![-1i8])),
+                    ids_where(n, |i| i % 2 == 0 && c_i8[i] == Some(-1)),
                 ),
                 (
-                    6,
-                    PushdownExpr::eq(Scalar::new(
-                        Arc::new(Float16Array::from(vec![f16::NAN])) as ArrayRef
-                    )),
-                    c_f16
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, v)| {
-                            v.is_some_and(|x| x.to_bits() == f16::NAN.to_bits())
-                                .then_some(Some(i as i32))
-                        })
-                        .collect(),
+                    8,
+                    eq_arr(UInt32Array::from(vec![u32::MAX])),
+                    ids_where(n, |i| i % 2 == 0 && c_u32[i] == Some(u32::MAX)),
+                ),
+                (
+                    9,
+                    eq_arr(Date32Array::from(vec![200])),
+                    ids_where(n, |i| i % 2 == 0 && c_d32[i] == Some(200)),
+                ),
+                (
+                    10,
+                    eq_arr(TimestampMicrosecondArray::from(vec![2_000_000i64])),
+                    ids_where(n, |i| i % 2 == 0 && c_ts[i] == Some(2_000_000)),
+                ),
+                (
+                    11,
+                    eq_arr(StringViewArray::from(vec!["hit"])),
+                    ids_where(n, |i| i % 2 == 0 && c_sv[i] == Some("hit")),
                 ),
             ];
 
@@ -1865,9 +1835,9 @@ mod tests {
                             ProjectionMask::leaves(ps, [col]),
                             expr
                         )]),
+                        Some(prior.clone()),
                         None,
-                        None,
-                        RowSelectionPolicy::Selectors,
+                        RowSelectionPolicy::Mask,
                         false,
                     ),
                     expected,
@@ -1875,15 +1845,34 @@ mod tests {
                 );
             }
         }
+
+        // Zero-length FLBA is rejected by bind_pushdown_expr and eval_dict_eq.
+        let flba0_desc = ColumnDescriptor::new(
+            Arc::new(
+                Type::primitive_type_builder("z", PhysicalType::FIXED_LEN_BYTE_ARRAY)
+                    .with_length(0)
+                    .build()
+                    .unwrap(),
+            ),
+            0,
+            0,
+            ColumnPath::from("z"),
+        );
+        let z_expr = eq_arr(FixedSizeBinaryArray::try_from_iter([&[][..]].into_iter()).unwrap());
+        assert!(bind_pushdown_expr(&z_expr, &flba0_desc, &DataType::FixedSizeBinary(0)).is_none());
+        assert!(
+            eval_dict_eq(
+                &BoundScalar::FixedLenByteArray(Bytes::new()),
+                &flba0_desc,
+                &[],
+                1
+            )
+            .is_err()
+        );
     }
 
     #[test]
-    fn dict_pushdown_and_selection_limit_and_demotion() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new("a", DataType::Utf8, true),
-            Field::new("b", DataType::Int32, true),
-        ]));
+    fn dict_pushdown_and_selection_limit_fallback_and_mixed_overflow() {
         let n = 400usize;
         let a_vals: Vec<_> = (0..n)
             .map(|i| [None, Some("k1"), Some("k2"), Some("k3")][i % 4])
@@ -1891,6 +1880,11 @@ mod tests {
         let b_vals: Vec<_> = (0..n)
             .map(|i| (i % 3 != 0).then_some((i % 2) as i32))
             .collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("a", DataType::Utf8, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
         let batch = RecordBatch::try_new(
             schema,
             vec![
@@ -1908,26 +1902,26 @@ mod tests {
                 .set_data_page_size_limit(128)
                 .build(),
         );
-        let meta = ParquetRecordBatchReaderBuilder::try_new(data.clone())
-            .unwrap()
-            .metadata()
-            .clone();
-        let ps = meta.file_metadata().schema_descr();
+        let meta = ArrowReaderMetadata::load(&data, Default::default()).unwrap();
+        let ps = meta.parquet_schema();
         let mask_a = ProjectionMask::leaves(ps, [1]);
         let mask_b = ProjectionMask::leaves(ps, [2]);
 
+        // Prior selection + cross-column AND + limit (sync & push).
         let prior = RowSelection::from(vec![
             RowSelector::skip(40),
             RowSelector::select(160),
             RowSelector::skip(80),
             RowSelector::select(120),
         ]);
-        let expected: Vec<_> = (0..n)
-            .filter(|&i| (40..200).contains(&i) || (280..400).contains(&i))
-            .filter(|&i| a_vals[i] == Some("k2") && b_vals[i] == Some(1))
-            .take(15)
-            .map(|i| Some(i as i32))
-            .collect();
+        let expected: Vec<_> = ids_where(n, |i| {
+            ((40..200).contains(&i) || (280..400).contains(&i))
+                && a_vals[i] == Some("k2")
+                && b_vals[i] == Some(1)
+        })
+        .into_iter()
+        .take(15)
+        .collect();
         for use_push in [false, true] {
             let filter = RowFilter::new(vec![
                 panic_on_eval(mask_a.clone(), eq_str("k2")),
@@ -1940,13 +1934,13 @@ mod tests {
                     Some(prior.clone()),
                     Some(15),
                     RowSelectionPolicy::Mask,
-                    use_push,
+                    use_push
                 ),
                 expected
             );
         }
 
-        // Same-column fused contradictory AND => empty; empty And => all rows including nulls.
+        // Fused contradictory AND => empty; empty And => all rows including nulls.
         let fused = RowFilter::new(vec![
             panic_on_eval(mask_a.clone(), eq_str("k1")),
             panic_on_eval(mask_a.clone(), eq_str("k2")),
@@ -1978,407 +1972,125 @@ mod tests {
             n
         );
 
-        // Scalar type mismatch cleanly demotes to ArrowPredicate::evaluate.
-        let mismatch_calls = Arc::new(AtomicUsize::new(0));
-        let mismatch_calls_clone = Arc::clone(&mismatch_calls);
-        let mismatch_pred = ArrowPredicateFn::new(mask_b, move |batch| {
-            mismatch_calls_clone.fetch_add(1, Ordering::Relaxed);
-            let col = batch.column(0).as_primitive::<Int32Type>();
-            Ok(col.iter().map(|v| Some(v == Some(1))).collect())
+        // Scalar type mismatch and unsupported encoding (DELTA_BYTE_ARRAY) fall back cleanly.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let mismatch = ArrowPredicateFn::new(mask_b, move |b| {
+            calls_c.fetch_add(1, Ordering::Relaxed);
+            Ok(b.column(0)
+                .as_primitive::<Int32Type>()
+                .iter()
+                .map(|v| Some(v == Some(1)))
+                .collect())
         })
         .with_pushdown_expr(eq_i64(1));
-        let expected_b1: Vec<_> = b_vals
-            .iter()
-            .enumerate()
-            .filter_map(|(i, v)| (*v == Some(1)).then_some(Some(i as i32)))
-            .collect();
         assert_eq!(
             read_ids(
                 data,
-                RowFilter::new(vec![Box::new(mismatch_pred)]),
+                RowFilter::new(vec![Box::new(mismatch)]),
                 None,
                 None,
                 RowSelectionPolicy::Selectors,
-                false,
+                false
             ),
-            expected_b1
+            ids_where(n, |i| b_vals[i] == Some(1))
         );
-        assert!(mismatch_calls.load(Ordering::Relaxed) > 0);
+        assert!(calls.swap(0, Ordering::Relaxed) > 0);
 
-        // Unsupported encoding (DELTA_BYTE_ARRAY) cleanly falls back to ArrowPredicate::evaluate.
         let delta_data = write_parquet(
             &batch,
             WriterProperties::builder()
                 .set_dictionary_enabled(false)
-                .set_column_encoding(
-                    crate::schema::types::ColumnPath::from("a"),
-                    Encoding::DELTA_BYTE_ARRAY,
-                )
+                .set_column_encoding(ColumnPath::from("a"), Encoding::DELTA_BYTE_ARRAY)
                 .build(),
         );
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_clone = Arc::clone(&calls);
-        let pred = ArrowPredicateFn::new(mask_a, move |batch| {
-            calls_clone.fetch_add(1, Ordering::Relaxed);
-            let col = batch.column(0).as_string::<i32>();
-            Ok(col.iter().map(|v| Some(v == Some("k2"))).collect())
+        let calls_c = Arc::clone(&calls);
+        let delta_pred = ArrowPredicateFn::new(mask_a, move |b| {
+            calls_c.fetch_add(1, Ordering::Relaxed);
+            Ok(b.column(0)
+                .as_string::<i32>()
+                .iter()
+                .map(|v| Some(v == Some("k2")))
+                .collect())
         })
         .with_pushdown_expr(eq_str("k2"));
-        let expected_k2: Vec<_> = a_vals
-            .iter()
-            .enumerate()
-            .filter_map(|(i, v)| (*v == Some("k2")).then_some(Some(i as i32)))
-            .collect();
         assert_eq!(
             read_ids(
                 delta_data,
-                RowFilter::new(vec![Box::new(pred)]),
+                RowFilter::new(vec![Box::new(delta_pred)]),
                 None,
                 None,
                 RowSelectionPolicy::Selectors,
-                false,
+                false
             ),
-            expected_k2
+            ids_where(n, |i| a_vals[i] == Some("k2"))
         );
         assert!(calls.load(Ordering::Relaxed) > 0);
-    }
 
-    #[test]
-    fn dict_pushdown_handles_all_null_v1_v2_pages_and_zero_len_flba() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new("s", DataType::Utf8, true),
-        ]));
-        let mut s_vals: Vec<Option<&str>> = Vec::with_capacity(400);
-        for i in 0..200 {
-            s_vals.push(Some(if i % 2 == 0 { "hit" } else { "miss" }));
-        }
-        s_vals.extend(std::iter::repeat_n(None, 200));
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(Int32Array::from((0..400).collect::<Vec<_>>())),
-                Arc::new(StringArray::from(s_vals)),
-            ],
-        )
-        .unwrap();
-
-        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
-            let props = WriterProperties::builder()
-                .set_writer_version(version)
-                .set_dictionary_enabled(true)
-                .set_data_page_row_count_limit(200)
-                .build();
-            let data = write_parquet(&batch, props);
-            let meta = ParquetRecordBatchReaderBuilder::try_new(data.clone())
-                .unwrap()
-                .metadata()
-                .clone();
-            let mask = ProjectionMask::leaves(meta.file_metadata().schema_descr(), [1]);
-            let expected: Vec<_> = (0..200).filter(|i| i % 2 == 0).map(Some).collect();
-            assert_eq!(
-                read_ids(
-                    data,
-                    RowFilter::new(vec![panic_on_eval(mask, eq_str("hit"))]),
-                    None,
-                    None,
-                    RowSelectionPolicy::Selectors,
-                    false,
-                ),
-                expected
-            );
-        }
-
-        let flba0_type = Arc::new(
-            crate::schema::types::Type::primitive_type_builder(
-                "z",
-                PhysicalType::FIXED_LEN_BYTE_ARRAY,
-            )
-            .with_length(0)
-            .build()
-            .unwrap(),
-        );
-        let flba0_desc = ColumnDescriptor::new(
-            flba0_type,
-            0,
-            0,
-            crate::schema::types::ColumnPath::new(vec!["z".to_string()]),
-        );
-        let z_scalar = Scalar::new(Arc::new(
-            FixedSizeBinaryArray::try_from_iter([&[][..]].into_iter()).unwrap(),
-        ) as ArrayRef);
-        assert!(
-            bind_pushdown_expr(
-                &PushdownExpr::eq(z_scalar),
-                &flba0_desc,
-                &DataType::FixedSizeBinary(0)
-            )
-            .is_none()
-        );
-        assert!(
-            eval_dict_eq(
-                &BoundScalar::FixedLenByteArray(Bytes::new()),
-                &flba0_desc,
-                &[],
-                1
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn dict_pushdown_single_value_dict_and_sparse_offset_index() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new("only", DataType::Utf8, true),
-        ]));
-        let n = 400usize;
-        let only_vals: Vec<Option<&str>> = (0..n)
-            .map(|i| if i % 3 == 0 { None } else { Some("sole") })
-            .collect();
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(Int32Array::from((0..n as i32).collect::<Vec<_>>())),
-                Arc::new(StringArray::from(only_vals.clone())),
-            ],
-        )
-        .unwrap();
-
-        let props = WriterProperties::builder()
-            .set_dictionary_enabled(true)
-            .set_data_page_row_count_limit(50)
-            .build();
-        let data = write_parquet(&batch, props);
-
-        let options = crate::arrow::arrow_reader::ArrowReaderOptions::new()
-            .with_page_index_policy(crate::file::metadata::PageIndexPolicy::Required);
-        let meta = crate::arrow::arrow_reader::ArrowReaderMetadata::load(&data, options).unwrap();
-        let mask = ProjectionMask::leaves(meta.parquet_schema(), [1]);
-
-        let prior = RowSelection::from(vec![
-            RowSelector::select(40),
-            RowSelector::skip(260),
-            RowSelector::select(100),
-        ]);
-        let expected: Vec<_> = (0..n)
-            .filter(|&i| !(40..300).contains(&i))
-            .filter(|&i| only_vals[i] == Some("sole"))
-            .map(|i| Some(i as i32))
-            .collect();
-
-        let mut dec = ParquetPushDecoderBuilder::new_with_metadata(meta)
-            .with_batch_size(64)
-            .with_row_selection(prior)
-            .with_row_filter(RowFilter::new(vec![panic_on_eval(mask, eq_str("sole"))]))
-            .build()
-            .unwrap();
-        let mut out = Vec::new();
-        loop {
-            match dec.try_decode().unwrap() {
-                DecodeResult::NeedsData(ranges) => {
-                    let bufs = ranges
-                        .iter()
-                        .map(|r| data.slice(r.start as usize..r.end as usize))
-                        .collect();
-                    dec.push_ranges(ranges, bufs).unwrap();
+        // Single-value dict with sparse offset index + mixed dict/PLAIN overflow row groups.
+        let mixed_vals: Vec<Option<String>> = (0..200)
+            .map(|i| {
+                if i < 100 {
+                    (i % 3 != 0).then(|| "sole".to_string())
+                } else if i == 150 {
+                    Some("sole".to_string())
+                } else {
+                    Some(format!("unique_rg1_overflow_value_{i:04}"))
                 }
-                DecodeResult::Data(b) => out.push(b),
-                DecodeResult::Finished => break,
-            }
-        }
-        let actual: Vec<_> = out
-            .iter()
-            .flat_map(|b| b.column(0).as_primitive::<Int32Type>().iter())
+            })
             .collect();
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn dict_pushdown_logical_types_and_fragmented_nullable_mask() {
-        let n = 200usize;
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new("i8", DataType::Int8, true),
-            Field::new("u32", DataType::UInt32, true),
-            Field::new("d32", DataType::Date32, true),
-            Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
-            Field::new("sv", DataType::Utf8View, true),
-        ]));
-        let i8_vals: Vec<_> = (0..n)
-            .map(|i| [None, Some(-1i8), Some(127i8)][i % 3])
-            .collect();
-        let u32_vals: Vec<_> = (0..n)
-            .map(|i| [None, Some(0u32), Some(u32::MAX)][i % 3])
-            .collect();
-        let d32_vals: Vec<_> = (0..n)
-            .map(|i| [None, Some(100), Some(200)][i % 3])
-            .collect();
-        let ts_vals: Vec<_> = (0..n)
-            .map(|i| [None, Some(1_000_000i64), Some(2_000_000i64)][i % 3])
-            .collect();
-        let sv_vals: Vec<_> = (0..n)
-            .map(|i| [None, Some("hit"), Some("miss")][i % 3])
-            .collect();
-
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(Int32Array::from((0..n as i32).collect::<Vec<_>>())),
-                Arc::new(Int8Array::from(i8_vals.clone())),
-                Arc::new(UInt32Array::from(u32_vals.clone())),
-                Arc::new(Date32Array::from(d32_vals.clone())),
-                Arc::new(TimestampMicrosecondArray::from(ts_vals.clone())),
-                Arc::new(StringViewArray::from(sv_vals.clone())),
-            ],
-        )
-        .unwrap();
-        let data = write_parquet(
-            &batch,
-            WriterProperties::builder()
-                .set_dictionary_enabled(true)
-                .build(),
-        );
-        let meta = ParquetRecordBatchReaderBuilder::try_new(data.clone())
-            .unwrap()
-            .metadata()
-            .clone();
-        let ps = meta.file_metadata().schema_descr();
-
-        let prior =
-            RowSelection::from_boolean_buffer(BooleanBuffer::collect_bool(n, |i| i % 2 == 0));
-
-        let cases: Vec<(usize, PushdownExpr, Vec<Option<i32>>)> = vec![
-            (
-                1,
-                PushdownExpr::eq(Scalar::new(
-                    Arc::new(Int8Array::from(vec![-1i8])) as ArrayRef
-                )),
-                (0..n)
-                    .filter(|&i| i % 2 == 0 && i8_vals[i] == Some(-1))
-                    .map(|i| Some(i as i32))
-                    .collect(),
-            ),
-            (
-                2,
-                PushdownExpr::eq(Scalar::new(
-                    Arc::new(UInt32Array::from(vec![u32::MAX])) as ArrayRef
-                )),
-                (0..n)
-                    .filter(|&i| i % 2 == 0 && u32_vals[i] == Some(u32::MAX))
-                    .map(|i| Some(i as i32))
-                    .collect(),
-            ),
-            (
-                3,
-                PushdownExpr::eq(Scalar::new(
-                    Arc::new(Date32Array::from(vec![200])) as ArrayRef
-                )),
-                (0..n)
-                    .filter(|&i| i % 2 == 0 && d32_vals[i] == Some(200))
-                    .map(|i| Some(i as i32))
-                    .collect(),
-            ),
-            (
-                4,
-                PushdownExpr::eq(Scalar::new(Arc::new(TimestampMicrosecondArray::from(vec![
-                    2_000_000i64,
-                ])) as ArrayRef)),
-                (0..n)
-                    .filter(|&i| i % 2 == 0 && ts_vals[i] == Some(2_000_000))
-                    .map(|i| Some(i as i32))
-                    .collect(),
-            ),
-            (
-                5,
-                PushdownExpr::eq(Scalar::new(
-                    Arc::new(StringViewArray::from(vec!["hit"])) as ArrayRef
-                )),
-                (0..n)
-                    .filter(|&i| i % 2 == 0 && sv_vals[i] == Some("hit"))
-                    .map(|i| Some(i as i32))
-                    .collect(),
-            ),
-        ];
-
-        for (col, expr, expected) in cases {
-            assert_eq!(
-                read_ids(
-                    data.clone(),
-                    RowFilter::new(vec![panic_on_eval(ProjectionMask::leaves(ps, [col]), expr)]),
-                    Some(prior.clone()),
-                    None,
-                    RowSelectionPolicy::Mask,
-                    false,
-                ),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn dict_pushdown_mixed_dict_and_plain_overflow_natively() {
-        // RG 0 is dictionary-encoded, RG 1 overflows mid-chunk to PLAIN.
-        // FilterValueDecoder evaluates BOTH natively without calling ArrowPredicate::evaluate!
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new("s", DataType::Utf8, true),
-        ]));
-        let mut s_vals = Vec::with_capacity(200);
-        for i in 0..100 {
-            s_vals.push(Some(if i % 4 == 0 {
-                "target".to_string()
-            } else {
-                "other".to_string()
-            }));
-        }
-        for i in 100..200 {
-            s_vals.push(Some(if i == 150 {
-                "target".to_string()
-            } else {
-                format!("unique_rg1_overflow_value_{i:04}")
-            }));
-        }
-        let batch = RecordBatch::try_new(
-            schema,
+        let mixed_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("s", DataType::Utf8, true),
+            ])),
             vec![
                 Arc::new(Int32Array::from((0..200).collect::<Vec<_>>())),
-                Arc::new(StringArray::from(s_vals.clone())),
+                Arc::new(StringArray::from(mixed_vals.clone())),
             ],
         )
         .unwrap();
-        let props = WriterProperties::builder()
-            .set_dictionary_enabled(true)
-            .set_dictionary_page_size_limit(64)
-            .set_max_row_group_row_count(Some(100))
-            .build();
-        let data = write_parquet(&batch, props);
-        let meta = ParquetRecordBatchReaderBuilder::try_new(data.clone())
-            .unwrap()
-            .metadata()
-            .clone();
-        assert!(is_all_dictionary_encoded(meta.row_group(0).column(1)));
-        assert!(!is_all_dictionary_encoded(meta.row_group(1).column(1)));
-        assert!(is_supported_for_encoded_filter(meta.row_group(1).column(1)));
+        let mixed_data = write_parquet(
+            &mixed_batch,
+            WriterProperties::builder()
+                .set_dictionary_enabled(true)
+                .set_dictionary_page_size_limit(64)
+                .set_data_page_row_count_limit(50)
+                .set_max_row_group_row_count(Some(100))
+                .build(),
+        );
+        let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+        let meta = ArrowReaderMetadata::load(&mixed_data, options).unwrap();
+        assert!(is_all_dictionary_encoded(
+            meta.metadata().row_group(0).column(1)
+        ));
+        assert!(!is_all_dictionary_encoded(
+            meta.metadata().row_group(1).column(1)
+        ));
+        assert!(is_supported_for_encoded_filter(
+            meta.metadata().row_group(1).column(1)
+        ));
 
-        let mask = ProjectionMask::leaves(meta.file_metadata().schema_descr(), [1]);
-        let expected: Vec<_> = s_vals
-            .iter()
-            .enumerate()
-            .filter_map(|(i, v)| (v.as_deref() == Some("target")).then_some(Some(i as i32)))
-            .collect();
-
+        let mask = ProjectionMask::leaves(meta.parquet_schema(), [1]);
+        let sparse_sel = RowSelection::from(vec![
+            RowSelector::select(40),
+            RowSelector::skip(80),
+            RowSelector::select(80),
+        ]);
+        let expected_mixed = ids_where(200, |i| {
+            !(40..120).contains(&i) && mixed_vals[i].as_deref() == Some("sole")
+        });
         for use_push in [false, true] {
             assert_eq!(
                 read_ids(
-                    data.clone(),
-                    RowFilter::new(vec![panic_on_eval(mask.clone(), eq_str("target"))]),
-                    None,
+                    mixed_data.clone(),
+                    RowFilter::new(vec![panic_on_eval(mask.clone(), eq_str("sole"))]),
+                    Some(sparse_sel.clone()),
                     None,
                     RowSelectionPolicy::Auto { threshold: 32 },
                     use_push,
                 ),
-                expected
+                expected_mixed
             );
         }
     }

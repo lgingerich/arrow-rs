@@ -5,11 +5,60 @@
 use crate::arrow::ProjectionMask;
 use crate::arrow::arrow_reader::{RowSelection, RowSelectionPolicy};
 use crate::schema::types::SchemaDescriptor;
-use arrow_array::{Array, BooleanArray, RecordBatch};
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, Scalar};
 use arrow_buffer::BooleanBuffer;
 use arrow_schema::ArrowError;
 use arrow_select::filter::{SlicesIterator, filter_record_batch, prep_null_mask_filter};
 use std::fmt::{Debug, Formatter};
+
+/// Comparison operators for [`PushdownExpr::Compare`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CompareOp {
+    /// Column equals the literal value (`NULL = value` and `column = NULL` yield `NULL`).
+    Eq,
+}
+
+/// A single-column predicate expression that Parquet decoders may evaluate
+/// directly on encoded data before materializing Arrow arrays.
+///
+/// Expressions follow SQL / Arrow three-valued logic (`true`, `false`, `null`),
+/// with `null` treated as `false` at the top-level [`RowFilter`] boundary.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum PushdownExpr {
+    /// Comparison between the column and a typed Arrow [`Scalar`] literal.
+    Compare {
+        /// Comparison operator.
+        op: CompareOp,
+        /// Typed literal value.
+        value: Scalar<ArrayRef>,
+    },
+    /// Three-valued logical conjunction (`AND`) of expressions on the same column.
+    ///
+    /// An empty `And` evaluates to `true` for all rows (including `NULL`s).
+    And(Vec<PushdownExpr>),
+}
+
+impl PushdownExpr {
+    /// Creates an equality predicate (`column = value`).
+    pub fn eq(value: Scalar<ArrayRef>) -> Self {
+        Self::Compare {
+            op: CompareOp::Eq,
+            value,
+        }
+    }
+
+    /// Creates a comparison predicate (`column <op> value`).
+    pub fn compare(op: CompareOp, value: Scalar<ArrayRef>) -> Self {
+        Self::Compare { op, value }
+    }
+
+    /// Creates a conjunction (`AND`) of predicates on the same column.
+    pub fn and(exprs: Vec<PushdownExpr>) -> Self {
+        Self::And(exprs)
+    }
+}
 
 /// A predicate operating on [`RecordBatch`]
 ///
@@ -35,6 +84,19 @@ pub trait ArrowPredicate: Send + 'static {
     /// * `true`:the row should be returned
     /// * `false` or `null`: the row should not be returned
     fn evaluate(&mut self, batch: RecordBatch) -> Result<BooleanArray, ArrowError>;
+
+    /// Optionally return a [`PushdownExpr`] semantically equivalent to
+    /// [`Self::evaluate`] over the column selected by [`Self::projection`].
+    ///
+    /// When `Some` and [`Self::projection`] selects a single top-level,
+    /// non-repeated leaf column, the Parquet reader may evaluate this predicate
+    /// directly on encoded column data (such as `RLE_DICTIONARY` pages) instead
+    /// of decoding into Arrow arrays. If an encoding, data type, or operator is
+    /// not supported for encoded pushdown, the reader transparently falls back
+    /// to [`Self::evaluate`].
+    fn pushdown_expr(&self) -> Option<&PushdownExpr> {
+        None
+    }
 }
 
 /// An [`ArrowPredicate`] created from an [`FnMut`] and a [`ProjectionMask`]
@@ -97,6 +159,7 @@ pub trait ArrowPredicate: Send + 'static {
 pub struct ArrowPredicateFn<F> {
     f: F,
     projection: ProjectionMask,
+    pushdown_expr: Option<PushdownExpr>,
 }
 
 impl<F> ArrowPredicateFn<F>
@@ -106,7 +169,18 @@ where
     /// Create a new [`ArrowPredicateFn`] that invokes `f` on the columns
     /// specified in `projection`.
     pub fn new(projection: ProjectionMask, f: F) -> Self {
-        Self { f, projection }
+        Self {
+            f,
+            projection,
+            pushdown_expr: None,
+        }
+    }
+
+    /// Attach a [`PushdownExpr`] equivalent to `f` for evaluating directly on
+    /// encoded Parquet data when supported.
+    pub fn with_pushdown_expr(mut self, expr: PushdownExpr) -> Self {
+        self.pushdown_expr = Some(expr);
+        self
     }
 }
 
@@ -120,6 +194,10 @@ where
 
     fn evaluate(&mut self, batch: RecordBatch) -> Result<BooleanArray, ArrowError> {
         (self.f)(batch)
+    }
+
+    fn pushdown_expr(&self) -> Option<&PushdownExpr> {
+        self.pushdown_expr.as_ref()
     }
 }
 
@@ -244,6 +322,8 @@ fn can_fuse_projection(projection: &ProjectionMask, parquet_schema: &SchemaDescr
 struct FusedPredicate {
     /// At least two predicates, all with the same projection.
     predicates: Vec<Box<dyn ArrowPredicate>>,
+    /// Precomputed conjunction when every fused predicate exposes a `PushdownExpr`.
+    pushdown_expr: Option<PushdownExpr>,
     /// Chooses how intermediate selections are composed. The output is always
     /// a [`BooleanArray`], so this is independent of the reader's
     /// [`RowSelectionPolicy`], which governs decoding.
@@ -260,8 +340,14 @@ impl FusedPredicate {
                 .windows(2)
                 .all(|pair| pair[0].projection() == pair[1].projection())
         );
+        let pushdown_expr = predicates
+            .iter()
+            .map(|predicate| predicate.pushdown_expr().cloned())
+            .collect::<Option<Vec<_>>>()
+            .map(PushdownExpr::And);
         Self {
             predicates,
+            pushdown_expr,
             composition_policy: RowSelectionPolicy::default(),
         }
     }
@@ -324,6 +410,10 @@ impl ArrowPredicate for FusedPredicate {
         };
         debug_assert_eq!(mask.len(), num_rows);
         Ok(BooleanArray::new(mask, None))
+    }
+
+    fn pushdown_expr(&self) -> Option<&PushdownExpr> {
+        self.pushdown_expr.as_ref()
     }
 }
 
@@ -572,6 +662,7 @@ mod tests {
                 for policy in POLICIES {
                     let mut fused = FusedPredicate {
                         predicates: make_predicates(),
+                        pushdown_expr: None,
                         composition_policy: policy,
                     };
                     let actual = fused.evaluate(batch.clone()).unwrap();

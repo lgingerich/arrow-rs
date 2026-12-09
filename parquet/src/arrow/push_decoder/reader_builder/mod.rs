@@ -8,6 +8,9 @@ mod stages;
 
 use crate::arrow::ProjectionMask;
 use crate::arrow::array_reader::{ArrayReaderBuilder, CacheOptions, RowGroupCache};
+use crate::arrow::arrow_reader::encoded_filter::{
+    bind_pushdown_expr, is_all_dictionary_encoded, resolve_leaf_arrow_type, single_leaf_column,
+};
 use crate::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 use crate::arrow::arrow_reader::selection::{LoadedRowRanges, RowSelectionStrategy};
 use crate::arrow::arrow_reader::{
@@ -554,14 +557,6 @@ impl RowGroupReaderBuilder {
                     &mut self.buffers,
                 )?;
 
-                let cache_options = filter_info.cache_builder().producer();
-
-                let array_reader = ArrayReaderBuilder::new(&row_group, &self.metrics)
-                    .with_batch_size(self.batch_size)
-                    .with_cache_options(Some(&cache_options))
-                    .with_parquet_metadata(&self.metadata)
-                    .build_array_reader(self.fields.as_deref(), predicate.projection())?;
-
                 // Auto resolution and loaded ranges are projection-specific, so restore the
                 // configured policy before preparing each predicate.
                 plan_builder = plan_builder.with_row_selection_policy(self.row_selection_policy);
@@ -583,15 +578,50 @@ impl RowGroupReaderBuilder {
                     .then(|| budget.selected_row_limit())
                     .flatten();
 
-                // Evaluate the filter via `with_predicate_options`, opting into
-                // early termination when this is the final predicate and an
-                // output limit was set.
-                let mut predicate_options =
-                    PredicateOptions::new(array_reader, filter_info.current_mut());
-                if let Some(limit) = predicate_limit {
-                    predicate_options = predicate_options.with_limit(limit, row_count);
+                let parquet_schema = self.metadata.file_metadata().schema_descr();
+                if let Some(expr) = predicate.pushdown_expr()
+                    && let Some(leaf_idx) =
+                        single_leaf_column(predicate.projection(), parquet_schema)
+                    && is_all_dictionary_encoded(
+                        self.metadata.row_group(row_group_idx).column(leaf_idx),
+                    )
+                    && let Some(arrow_type) = resolve_leaf_arrow_type(
+                        self.fields.as_deref(),
+                        parquet_schema.column(leaf_idx).as_ref(),
+                        leaf_idx,
+                    )
+                    && let Some(bound) = bind_pushdown_expr(
+                        expr,
+                        parquet_schema.column(leaf_idx).as_ref(),
+                        &arrow_type,
+                    )
+                {
+                    plan_builder = plan_builder.with_encoded_predicate(
+                        &row_group,
+                        leaf_idx,
+                        &bound,
+                        predicate_limit,
+                        row_count,
+                    )?;
+                } else {
+                    let cache_options = filter_info.cache_builder().producer();
+
+                    let array_reader = ArrayReaderBuilder::new(&row_group, &self.metrics)
+                        .with_batch_size(self.batch_size)
+                        .with_cache_options(Some(&cache_options))
+                        .with_parquet_metadata(&self.metadata)
+                        .build_array_reader(self.fields.as_deref(), predicate.projection())?;
+
+                    // Evaluate the filter via `with_predicate_options`, opting into
+                    // early termination when this is the final predicate and an
+                    // output limit was set.
+                    let mut predicate_options =
+                        PredicateOptions::new(array_reader, filter_info.current_mut());
+                    if let Some(limit) = predicate_limit {
+                        predicate_options = predicate_options.with_limit(limit, row_count);
+                    }
+                    plan_builder = plan_builder.with_predicate_options(predicate_options)?;
                 }
-                plan_builder = plan_builder.with_predicate_options(predicate_options)?;
 
                 let row_group_info = RowGroupInfo {
                     row_group_idx,
@@ -853,13 +883,28 @@ impl RowGroupReaderBuilder {
         if max_predicate_cache_size == 0 {
             return None;
         }
-        let mut cache_projection = filter.predicates.first()?.projection().clone();
+        let schema_descr = metadata.file_metadata().schema_descr();
+        let mut cache_projection: Option<ProjectionMask> = None;
         for predicate in &filter.predicates {
-            cache_projection.union(predicate.projection());
+            // Encoded pushdown predicates on all-dictionary columns do not populate the Arrow predicate cache.
+            if predicate.pushdown_expr().is_some()
+                && let Some(leaf_idx) = single_leaf_column(predicate.projection(), schema_descr)
+                && metadata
+                    .row_groups()
+                    .iter()
+                    .all(|rg| is_all_dictionary_encoded(rg.column(leaf_idx)))
+            {
+                continue;
+            }
+            match &mut cache_projection {
+                Some(mask) => mask.union(predicate.projection()),
+                None => cache_projection = Some(predicate.projection().clone()),
+            }
         }
+        let mut cache_projection = cache_projection?;
         cache_projection.intersect(projection);
         // Exclude leaves belonging to roots that span multiple parquet leaves (i.e. nested columns)
-        cache_projection.without_nested_types(metadata.file_metadata().schema_descr())
+        cache_projection.without_nested_types(schema_descr)
     }
 
     /// Get the offset index for the specified row group, if any

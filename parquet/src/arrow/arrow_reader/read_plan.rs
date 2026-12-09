@@ -5,7 +5,8 @@
 //! [`ReadPlan`] and [`ReadPlanBuilder`] for determining which rows to read
 //! from a Parquet file
 
-use crate::arrow::array_reader::ArrayReader;
+use crate::arrow::array_reader::{ArrayReader, RowGroups};
+use crate::arrow::arrow_reader::encoded_filter::{BoundExpr, evaluate_encoded_predicate};
 use crate::arrow::arrow_reader::selection::{
     LoadedRowRanges, RowSelectionPolicy, RowSelectionStrategy,
 };
@@ -170,7 +171,7 @@ impl ReadPlanBuilder {
     /// Like [`Self::with_predicate`], but allows additional options such as a
     /// match-count limit for early termination (see
     /// [`PredicateOptions::with_limit`]).
-    pub fn with_predicate_options(mut self, options: PredicateOptions<'_>) -> Result<Self> {
+    pub fn with_predicate_options(self, options: PredicateOptions<'_>) -> Result<Self> {
         let PredicateOptions {
             array_reader,
             predicate,
@@ -229,6 +230,33 @@ impl ReadPlanBuilder {
             }
         }
 
+        Ok(self.apply_filter_results(filters, processed_rows, expected_rows))
+    }
+
+    /// Evaluates a bound [`BoundExpr`] directly on dictionary-encoded Parquet pages.
+    pub(crate) fn with_encoded_predicate(
+        self,
+        row_groups: &dyn RowGroups,
+        leaf_idx: usize,
+        expr: &BoundExpr,
+        limit: Option<usize>,
+        total_rows: usize,
+    ) -> Result<Self> {
+        let expected_rows = match self.selection.as_ref() {
+            Some(s) => Some(s.row_count()),
+            None => limit.map(|_| total_rows),
+        };
+        let (filters, processed_rows) =
+            evaluate_encoded_predicate(row_groups, leaf_idx, expr, self.selection.as_ref(), limit)?;
+        Ok(self.apply_filter_results(filters, processed_rows, expected_rows))
+    }
+
+    fn apply_filter_results(
+        mut self,
+        mut filters: Vec<BooleanArray>,
+        processed_rows: usize,
+        expected_rows: Option<usize>,
+    ) -> Self {
         // Pad the tail so the filters cover `expected_rows` total. This keeps
         // the invariant that the resulting `RowSelection` spans every row the
         // reader would have produced — rows past the early break are marked
@@ -247,7 +275,7 @@ impl ReadPlanBuilder {
         // selection.
         let all_selected = filters.iter().all(|f| f.true_count() == f.len());
         if all_selected {
-            return Ok(self);
+            return self;
         }
         let raw = match (self.selection.as_ref(), self.row_selection_policy) {
             (Some(selection), _) if selection.as_mask().is_some() => {
@@ -262,7 +290,7 @@ impl ReadPlanBuilder {
             Some(selection) => Some(selection.and_then(&raw)),
             None => Some(raw),
         };
-        Ok(self)
+        self
     }
 
     /// Create a final `ReadPlan` the read plan for the scan

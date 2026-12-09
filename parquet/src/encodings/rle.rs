@@ -420,6 +420,15 @@ pub struct RleDecoder {
     current_value: Option<u64>,
 }
 
+/// A decoded run yielded by [`RleDecoder::visit_runs`].
+#[cfg(feature = "arrow")]
+pub(crate) enum RleRun<'a> {
+    /// A run-length encoded sequence of `count` copies of `value`.
+    Rle(u32, usize),
+    /// A slice of unpacked bit-packed values.
+    Packed(&'a [u32]),
+}
+
 impl RleDecoder {
     /// Creates a new `RleDecoder` with the specified bit width.
     ///
@@ -597,6 +606,52 @@ impl RleDecoder {
             }
         }
         Ok((matching, skipped))
+    }
+
+    /// Visits up to `num_values` decoded `u32` values in run-level chunks.
+    ///
+    /// RLE runs are yielded without expansion; bit-packed runs are unpacked into
+    /// a stack scratch buffer. Returns the total number of values visited.
+    #[cfg(feature = "arrow")]
+    pub(crate) fn visit_runs<F>(&mut self, num_values: usize, mut on_run: F) -> Result<usize>
+    where
+        F: FnMut(RleRun<'_>) -> Result<()>,
+    {
+        debug_assert!(self.bit_width <= MAX_RLE_DICTIONARY_BIT_WIDTH);
+        let mut scratch = [0u32; 1024];
+        let mut visited = 0;
+        while visited < num_values {
+            if self.rle_left > 0 {
+                let count = cmp::min(num_values - visited, self.rle_left as usize);
+                let value = u32::try_from(self.current_value.unwrap())
+                    .map_err(|_| general_err!("dictionary index exceeds u32::MAX"))?;
+                on_run(RleRun::Rle(value, count))?;
+                self.rle_left -= count as u32;
+                visited += count;
+            } else if self.bit_packed_left > 0 {
+                let count = cmp::min(
+                    cmp::min(num_values - visited, self.bit_packed_left as usize),
+                    scratch.len(),
+                );
+                let bit_reader = self
+                    .bit_reader
+                    .as_mut()
+                    .ok_or_else(|| general_err!("bit_reader should be set"))?;
+                let read =
+                    bit_reader.get_batch::<u32>(&mut scratch[..count], self.bit_width as usize);
+                if read == 0 {
+                    // Match get_batch's handling of truncated final packed runs.
+                    self.bit_packed_left = 0;
+                    continue;
+                }
+                on_run(RleRun::Packed(&scratch[..read]))?;
+                self.bit_packed_left -= read as u32;
+                visited += read;
+            } else if !self.reload()? {
+                break;
+            }
+        }
+        Ok(visited)
     }
 
     #[inline(never)]

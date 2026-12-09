@@ -9,7 +9,7 @@ use arrow_array::{BooleanArray, RecordBatch, RecordBatchReader};
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_schema::{ArrowError, DataType as ArrowType, FieldRef, Schema, SchemaRef};
 use arrow_select::filter::filter_record_batch;
-pub use filter::{ArrowPredicate, ArrowPredicateFn, RowFilter};
+pub use filter::{ArrowPredicate, ArrowPredicateFn, CompareOp, PushdownExpr, RowFilter};
 use selection::MaskCursor;
 pub use selection::{
     MaskRunIter, RowSelection, RowSelectionCursor, RowSelectionPolicy, RowSelector,
@@ -39,6 +39,7 @@ use crate::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 // Exposed so integration tests and benchmarks can temporarily override the threshold.
 pub use read_plan::{PredicateOptions, ReadPlan, ReadPlanBuilder};
 
+pub(crate) mod encoded_filter;
 mod filter;
 pub mod metrics;
 mod read_plan;
@@ -1358,7 +1359,7 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
             batch_size,
             row_group_plan,
             projection,
-            mut filter,
+            filter,
             row_selection_policy,
             limit,
             offset,
@@ -1385,6 +1386,8 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
             .with_row_selection_policy(row_selection_policy);
 
         // Update selection based on any filters
+        let parquet_schema = reader.metadata.file_metadata().schema_descr();
+        let mut filter = filter.map(|f| f.fuse_same_projection(parquet_schema));
         if let Some(filter) = filter.as_mut() {
             for predicate in &mut filter.predicates {
                 // break early if we have ruled out all rows
@@ -1392,15 +1395,38 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
                     break;
                 }
 
-                let mut cache_projection = predicate.projection().clone();
-                cache_projection.intersect(&projection);
+                if let Some(expr) = predicate.pushdown_expr()
+                    && let Some(leaf_idx) =
+                        encoded_filter::single_leaf_column(predicate.projection(), parquet_schema)
+                    && reader
+                        .row_groups()
+                        .all(|rg| encoded_filter::is_all_dictionary_encoded(rg.column(leaf_idx)))
+                    && let Some(arrow_type) = encoded_filter::resolve_leaf_arrow_type(
+                        fields.as_deref(),
+                        parquet_schema.column(leaf_idx).as_ref(),
+                        leaf_idx,
+                    )
+                    && let Some(bound) = encoded_filter::bind_pushdown_expr(
+                        expr,
+                        parquet_schema.column(leaf_idx).as_ref(),
+                        &arrow_type,
+                    )
+                {
+                    plan_builder = plan_builder.with_encoded_predicate(
+                        &reader,
+                        leaf_idx,
+                        &bound,
+                        None,
+                        reader.num_rows(),
+                    )?;
+                } else {
+                    let array_reader = ArrayReaderBuilder::new(&reader, &metrics)
+                        .with_batch_size(batch_size)
+                        .with_parquet_metadata(&reader.metadata)
+                        .build_array_reader(fields.as_deref(), predicate.projection())?;
 
-                let array_reader = ArrayReaderBuilder::new(&reader, &metrics)
-                    .with_batch_size(batch_size)
-                    .with_parquet_metadata(&reader.metadata)
-                    .build_array_reader(fields.as_deref(), predicate.projection())?;
-
-                plan_builder = plan_builder.with_predicate(array_reader, predicate.as_mut())?;
+                    plan_builder = plan_builder.with_predicate(array_reader, predicate.as_mut())?;
+                }
             }
         }
 

@@ -51,8 +51,14 @@ pub(crate) fn try_bind_predicate<'a>(
         return None;
     }
     let col_desc = parquet_schema.column(leaf_idx);
-    let arrow_type = resolve_leaf_arrow_type(fields, col_desc.as_ref(), leaf_idx)?;
-    let bound = bind_pushdown_expr(expr, col_desc.as_ref(), &arrow_type)?;
+    let arrow_type = fields
+        .and_then(|f| f.top_level_leaf_arrow_type(leaf_idx).cloned())
+        .or_else(|| {
+            parquet_to_arrow_field(col_desc.as_ref())
+                .ok()
+                .map(|f| f.data_type().clone())
+        })?;
+    let bound = BoundExpr::bind(expr, col_desc.as_ref(), &arrow_type)?;
     Some((leaf_idx, bound))
 }
 
@@ -73,7 +79,7 @@ pub(crate) fn single_leaf_column(
 
 /// Returns `true` if every data page in `col_meta` is guaranteed to be
 /// dictionary-encoded (`RLE_DICTIONARY` or `PLAIN_DICTIONARY`).
-pub(crate) fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
+fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
     if col_meta.dictionary_page_offset().is_none() {
         return false;
     }
@@ -98,20 +104,6 @@ pub(crate) fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool 
         return saw_data_page;
     }
     false
-}
-
-/// Resolves the Arrow [`ArrowType`] for a top-level leaf column `leaf_idx`.
-fn resolve_leaf_arrow_type(
-    fields: Option<&ParquetField>,
-    col_desc: &ColumnDescriptor,
-    leaf_idx: usize,
-) -> Option<ArrowType> {
-    if let Some(dt) = fields.and_then(|f| f.top_level_leaf_arrow_type(leaf_idx)) {
-        return Some(dt.clone());
-    }
-    parquet_to_arrow_field(col_desc)
-        .ok()
-        .map(|f| f.data_type().clone())
 }
 
 /// Three-valued SQL / Kleene boolean result.
@@ -158,6 +150,29 @@ pub(crate) enum BoundExpr {
 }
 
 impl BoundExpr {
+    /// Binds `expr` against `col_desc` and `arrow_type`, returning `None` if any
+    /// sub-expression or scalar type is not supported for encoded pushdown.
+    fn bind(
+        expr: &PushdownExpr,
+        col_desc: &ColumnDescriptor,
+        arrow_type: &ArrowType,
+    ) -> Option<Self> {
+        match expr {
+            PushdownExpr::Compare { op, value } => {
+                let (arr, _) = value.get();
+                Some(Self::Compare {
+                    op: *op,
+                    value: BoundScalar::bind(arr, col_desc, arrow_type)?,
+                })
+            }
+            PushdownExpr::And(children) => children
+                .iter()
+                .map(|c| Self::bind(c, col_desc, arrow_type))
+                .collect::<Option<Vec<_>>>()
+                .map(Self::And),
+        }
+    }
+
     /// Evaluates this expression on a `NULL` column value under 3-valued logic.
     fn eval_null(&self) -> TriBool {
         match self {
@@ -169,173 +184,275 @@ impl BoundExpr {
                 .fold(TriBool::True, |acc, child| acc.and(child.eval_null())),
         }
     }
-}
 
-/// Binds `expr` against `col_desc` and `arrow_type`, returning `None` if any
-/// sub-expression or scalar type is not supported for encoded pushdown.
-pub(crate) fn bind_pushdown_expr(
-    expr: &PushdownExpr,
-    col_desc: &ColumnDescriptor,
-    arrow_type: &ArrowType,
-) -> Option<BoundExpr> {
-    match expr {
-        PushdownExpr::Compare { op, value } => {
-            let (arr, _) = value.get();
-            Some(BoundExpr::Compare {
-                op: *op,
-                value: bind_scalar(arr, col_desc, arrow_type)?,
-            })
+    fn eval_dict(
+        &self,
+        col_desc: &ColumnDescriptor,
+        buf: &Bytes,
+        num_values: usize,
+        encoding: Encoding,
+    ) -> Result<DictMatch> {
+        if !matches!(
+            encoding,
+            Encoding::PLAIN | Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
+        ) {
+            return Err(nyi_err!(
+                "Invalid/Unsupported encoding type for dictionary: {encoding}"
+            ));
         }
-        PushdownExpr::And(children) => children
-            .iter()
-            .map(|c| bind_pushdown_expr(c, col_desc, arrow_type))
-            .collect::<Option<Vec<_>>>()
-            .map(BoundExpr::And),
-    }
-}
 
-fn is_var_binary_type(dt: &ArrowType) -> bool {
-    dt.is_binary() && !matches!(dt, ArrowType::FixedSizeBinary(_))
-}
-
-fn bind_scalar(
-    arr: &dyn Array,
-    col_desc: &ColumnDescriptor,
-    arrow_type: &ArrowType,
-) -> Option<BoundScalar> {
-    let scalar_type = arr.data_type();
-    let compatible = scalar_type == arrow_type
-        || (scalar_type.is_string() && arrow_type.is_string())
-        || (is_var_binary_type(scalar_type) && is_var_binary_type(arrow_type));
-    if !compatible {
-        return None;
-    }
-
-    macro_rules! prim {
-        ($ty:ty, $variant:ident) => {
-            if arr.is_null(0) {
-                Some(BoundScalar::Null)
-            } else {
-                Some(BoundScalar::$variant(arr.as_primitive::<$ty>().value(0)))
+        match self {
+            Self::And(children) => {
+                let mut acc = DictMatch::All;
+                for child in children {
+                    acc = acc.and(child.eval_dict(col_desc, buf, num_values, encoding)?);
+                    if matches!(acc, DictMatch::None) {
+                        return Ok(DictMatch::None);
+                    }
+                }
+                Ok(acc)
             }
-        };
-        ($ty:ty, $variant:ident, $cast:ty) => {
-            if arr.is_null(0) {
-                Some(BoundScalar::Null)
-            } else {
-                Some(BoundScalar::$variant(
-                    arr.as_primitive::<$ty>().value(0) as $cast
-                ))
-            }
-        };
+            Self::Compare {
+                op: CompareOp::Eq,
+                value,
+            } => value.eval_dict_eq(col_desc, buf.as_ref(), num_values),
+        }
     }
+}
 
-    match (col_desc.physical_type(), scalar_type) {
-        (PhysicalType::BOOLEAN, ArrowType::Boolean) => Some(if arr.is_null(0) {
-            BoundScalar::Null
-        } else {
-            BoundScalar::Boolean(arr.as_boolean().value(0))
-        }),
-        (PhysicalType::INT32, ArrowType::Int8) => prim!(Int8Type, Int32, i32),
-        (PhysicalType::INT32, ArrowType::Int16) => prim!(Int16Type, Int32, i32),
-        (PhysicalType::INT32, ArrowType::Int32) => prim!(Int32Type, Int32),
-        (PhysicalType::INT32, ArrowType::UInt8) => prim!(UInt8Type, Int32, i32),
-        (PhysicalType::INT32, ArrowType::UInt16) => prim!(UInt16Type, Int32, i32),
-        (PhysicalType::INT32, ArrowType::UInt32) => prim!(UInt32Type, Int32, i32),
-        (PhysicalType::INT32, ArrowType::Date32) => prim!(Date32Type, Int32),
-        (PhysicalType::INT32, ArrowType::Time32(TimeUnit::Second)) => {
-            prim!(Time32SecondType, Int32)
+impl BoundScalar {
+    fn bind(arr: &dyn Array, col_desc: &ColumnDescriptor, arrow_type: &ArrowType) -> Option<Self> {
+        let is_var_binary =
+            |dt: &ArrowType| dt.is_binary() && !matches!(dt, ArrowType::FixedSizeBinary(_));
+        let scalar_type = arr.data_type();
+        let compatible = scalar_type == arrow_type
+            || (scalar_type.is_string() && arrow_type.is_string())
+            || (is_var_binary(scalar_type) && is_var_binary(arrow_type));
+        if !compatible {
+            return None;
         }
-        (PhysicalType::INT32, ArrowType::Time32(TimeUnit::Millisecond)) => {
-            prim!(Time32MillisecondType, Int32)
+
+        macro_rules! prim {
+            ($ty:ty, $variant:ident) => {
+                if arr.is_null(0) {
+                    Some(BoundScalar::Null)
+                } else {
+                    Some(BoundScalar::$variant(arr.as_primitive::<$ty>().value(0)))
+                }
+            };
+            ($ty:ty, $variant:ident, $cast:ty) => {
+                if arr.is_null(0) {
+                    Some(BoundScalar::Null)
+                } else {
+                    Some(BoundScalar::$variant(
+                        arr.as_primitive::<$ty>().value(0) as $cast
+                    ))
+                }
+            };
         }
-        (PhysicalType::INT32, ArrowType::Decimal32(_, _)) => prim!(Decimal32Type, Int32),
-        (PhysicalType::INT64, ArrowType::Int64) => prim!(Int64Type, Int64),
-        (PhysicalType::INT64, ArrowType::UInt64) => prim!(UInt64Type, Int64, i64),
-        (PhysicalType::INT64, ArrowType::Time64(TimeUnit::Microsecond)) => {
-            prim!(Time64MicrosecondType, Int64)
-        }
-        (PhysicalType::INT64, ArrowType::Time64(TimeUnit::Nanosecond)) => {
-            prim!(Time64NanosecondType, Int64)
-        }
-        (PhysicalType::INT64, ArrowType::Timestamp(TimeUnit::Second, _)) => {
-            prim!(TimestampSecondType, Int64)
-        }
-        (PhysicalType::INT64, ArrowType::Timestamp(TimeUnit::Millisecond, _)) => {
-            prim!(TimestampMillisecondType, Int64)
-        }
-        (PhysicalType::INT64, ArrowType::Timestamp(TimeUnit::Microsecond, _)) => {
-            prim!(TimestampMicrosecondType, Int64)
-        }
-        (PhysicalType::INT64, ArrowType::Timestamp(TimeUnit::Nanosecond, _)) => {
-            prim!(TimestampNanosecondType, Int64)
-        }
-        (PhysicalType::INT64, ArrowType::Duration(TimeUnit::Second)) => {
-            prim!(DurationSecondType, Int64)
-        }
-        (PhysicalType::INT64, ArrowType::Duration(TimeUnit::Millisecond)) => {
-            prim!(DurationMillisecondType, Int64)
-        }
-        (PhysicalType::INT64, ArrowType::Duration(TimeUnit::Microsecond)) => {
-            prim!(DurationMicrosecondType, Int64)
-        }
-        (PhysicalType::INT64, ArrowType::Duration(TimeUnit::Nanosecond)) => {
-            prim!(DurationNanosecondType, Int64)
-        }
-        (PhysicalType::INT64, ArrowType::Decimal64(_, _)) => prim!(Decimal64Type, Int64),
-        (PhysicalType::FLOAT, ArrowType::Float32) => prim!(Float32Type, Float),
-        (PhysicalType::DOUBLE, ArrowType::Float64) => prim!(Float64Type, Double),
-        (PhysicalType::BYTE_ARRAY, ArrowType::Utf8) => Some(if arr.is_null(0) {
-            BoundScalar::Null
-        } else {
-            BoundScalar::ByteArray(Bytes::copy_from_slice(
-                arr.as_string::<i32>().value(0).as_bytes(),
-            ))
-        }),
-        (PhysicalType::BYTE_ARRAY, ArrowType::LargeUtf8) => Some(if arr.is_null(0) {
-            BoundScalar::Null
-        } else {
-            BoundScalar::ByteArray(Bytes::copy_from_slice(
-                arr.as_string::<i64>().value(0).as_bytes(),
-            ))
-        }),
-        (PhysicalType::BYTE_ARRAY, ArrowType::Utf8View) => Some(if arr.is_null(0) {
-            BoundScalar::Null
-        } else {
-            BoundScalar::ByteArray(Bytes::copy_from_slice(
-                arr.as_string_view().value(0).as_bytes(),
-            ))
-        }),
-        (PhysicalType::BYTE_ARRAY, ArrowType::Binary) => Some(if arr.is_null(0) {
-            BoundScalar::Null
-        } else {
-            BoundScalar::ByteArray(Bytes::copy_from_slice(arr.as_binary::<i32>().value(0)))
-        }),
-        (PhysicalType::BYTE_ARRAY, ArrowType::LargeBinary) => Some(if arr.is_null(0) {
-            BoundScalar::Null
-        } else {
-            BoundScalar::ByteArray(Bytes::copy_from_slice(arr.as_binary::<i64>().value(0)))
-        }),
-        (PhysicalType::BYTE_ARRAY, ArrowType::BinaryView) => Some(if arr.is_null(0) {
-            BoundScalar::Null
-        } else {
-            BoundScalar::ByteArray(Bytes::copy_from_slice(arr.as_binary_view().value(0)))
-        }),
-        (PhysicalType::FIXED_LEN_BYTE_ARRAY, ArrowType::Float16) if col_desc.type_length() == 2 => {
-            prim!(Float16Type, Float16, f16)
-        }
-        (PhysicalType::FIXED_LEN_BYTE_ARRAY, ArrowType::FixedSizeBinary(len))
-            if *len > 0 && col_desc.type_length() == *len =>
-        {
-            Some(if arr.is_null(0) {
+
+        match (col_desc.physical_type(), scalar_type) {
+            (PhysicalType::BOOLEAN, ArrowType::Boolean) => Some(if arr.is_null(0) {
                 BoundScalar::Null
             } else {
-                BoundScalar::FixedLenByteArray(Bytes::copy_from_slice(
-                    arr.as_fixed_size_binary().value(0),
+                BoundScalar::Boolean(arr.as_boolean().value(0))
+            }),
+            (PhysicalType::INT32, ArrowType::Int8) => prim!(Int8Type, Int32, i32),
+            (PhysicalType::INT32, ArrowType::Int16) => prim!(Int16Type, Int32, i32),
+            (PhysicalType::INT32, ArrowType::Int32) => prim!(Int32Type, Int32),
+            (PhysicalType::INT32, ArrowType::UInt8) => prim!(UInt8Type, Int32, i32),
+            (PhysicalType::INT32, ArrowType::UInt16) => prim!(UInt16Type, Int32, i32),
+            (PhysicalType::INT32, ArrowType::UInt32) => prim!(UInt32Type, Int32, i32),
+            (PhysicalType::INT32, ArrowType::Date32) => prim!(Date32Type, Int32),
+            (PhysicalType::INT32, ArrowType::Time32(TimeUnit::Second)) => {
+                prim!(Time32SecondType, Int32)
+            }
+            (PhysicalType::INT32, ArrowType::Time32(TimeUnit::Millisecond)) => {
+                prim!(Time32MillisecondType, Int32)
+            }
+            (PhysicalType::INT32, ArrowType::Decimal32(_, _)) => prim!(Decimal32Type, Int32),
+            (PhysicalType::INT64, ArrowType::Int64) => prim!(Int64Type, Int64),
+            (PhysicalType::INT64, ArrowType::UInt64) => prim!(UInt64Type, Int64, i64),
+            (PhysicalType::INT64, ArrowType::Time64(TimeUnit::Microsecond)) => {
+                prim!(Time64MicrosecondType, Int64)
+            }
+            (PhysicalType::INT64, ArrowType::Time64(TimeUnit::Nanosecond)) => {
+                prim!(Time64NanosecondType, Int64)
+            }
+            (PhysicalType::INT64, ArrowType::Timestamp(TimeUnit::Second, _)) => {
+                prim!(TimestampSecondType, Int64)
+            }
+            (PhysicalType::INT64, ArrowType::Timestamp(TimeUnit::Millisecond, _)) => {
+                prim!(TimestampMillisecondType, Int64)
+            }
+            (PhysicalType::INT64, ArrowType::Timestamp(TimeUnit::Microsecond, _)) => {
+                prim!(TimestampMicrosecondType, Int64)
+            }
+            (PhysicalType::INT64, ArrowType::Timestamp(TimeUnit::Nanosecond, _)) => {
+                prim!(TimestampNanosecondType, Int64)
+            }
+            (PhysicalType::INT64, ArrowType::Duration(TimeUnit::Second)) => {
+                prim!(DurationSecondType, Int64)
+            }
+            (PhysicalType::INT64, ArrowType::Duration(TimeUnit::Millisecond)) => {
+                prim!(DurationMillisecondType, Int64)
+            }
+            (PhysicalType::INT64, ArrowType::Duration(TimeUnit::Microsecond)) => {
+                prim!(DurationMicrosecondType, Int64)
+            }
+            (PhysicalType::INT64, ArrowType::Duration(TimeUnit::Nanosecond)) => {
+                prim!(DurationNanosecondType, Int64)
+            }
+            (PhysicalType::INT64, ArrowType::Decimal64(_, _)) => prim!(Decimal64Type, Int64),
+            (PhysicalType::FLOAT, ArrowType::Float32) => prim!(Float32Type, Float),
+            (PhysicalType::DOUBLE, ArrowType::Float64) => prim!(Float64Type, Double),
+            (PhysicalType::BYTE_ARRAY, ArrowType::Utf8) => Some(if arr.is_null(0) {
+                BoundScalar::Null
+            } else {
+                BoundScalar::ByteArray(Bytes::copy_from_slice(
+                    arr.as_string::<i32>().value(0).as_bytes(),
                 ))
-            })
+            }),
+            (PhysicalType::BYTE_ARRAY, ArrowType::LargeUtf8) => Some(if arr.is_null(0) {
+                BoundScalar::Null
+            } else {
+                BoundScalar::ByteArray(Bytes::copy_from_slice(
+                    arr.as_string::<i64>().value(0).as_bytes(),
+                ))
+            }),
+            (PhysicalType::BYTE_ARRAY, ArrowType::Utf8View) => Some(if arr.is_null(0) {
+                BoundScalar::Null
+            } else {
+                BoundScalar::ByteArray(Bytes::copy_from_slice(
+                    arr.as_string_view().value(0).as_bytes(),
+                ))
+            }),
+            (PhysicalType::BYTE_ARRAY, ArrowType::Binary) => Some(if arr.is_null(0) {
+                BoundScalar::Null
+            } else {
+                BoundScalar::ByteArray(Bytes::copy_from_slice(arr.as_binary::<i32>().value(0)))
+            }),
+            (PhysicalType::BYTE_ARRAY, ArrowType::LargeBinary) => Some(if arr.is_null(0) {
+                BoundScalar::Null
+            } else {
+                BoundScalar::ByteArray(Bytes::copy_from_slice(arr.as_binary::<i64>().value(0)))
+            }),
+            (PhysicalType::BYTE_ARRAY, ArrowType::BinaryView) => Some(if arr.is_null(0) {
+                BoundScalar::Null
+            } else {
+                BoundScalar::ByteArray(Bytes::copy_from_slice(arr.as_binary_view().value(0)))
+            }),
+            (PhysicalType::FIXED_LEN_BYTE_ARRAY, ArrowType::Float16)
+                if col_desc.type_length() == 2 =>
+            {
+                prim!(Float16Type, Float16, f16)
+            }
+            (PhysicalType::FIXED_LEN_BYTE_ARRAY, ArrowType::FixedSizeBinary(len))
+                if *len > 0 && col_desc.type_length() == *len =>
+            {
+                Some(if arr.is_null(0) {
+                    BoundScalar::Null
+                } else {
+                    BoundScalar::FixedLenByteArray(Bytes::copy_from_slice(
+                        arr.as_fixed_size_binary().value(0),
+                    ))
+                })
+            }
+            _ => None,
         }
-        _ => None,
+    }
+
+    fn eval_dict_eq(
+        &self,
+        col_desc: &ColumnDescriptor,
+        raw: &[u8],
+        num_values: usize,
+    ) -> Result<DictMatch> {
+        match self {
+            Self::Null => Ok(DictMatch::None),
+            Self::Boolean(target) => {
+                let required = num_values.div_ceil(8);
+                if raw.len() < required {
+                    return Err(eof_err!(
+                        "Dictionary page truncated: need {required} bytes for {num_values} booleans, got {}",
+                        raw.len()
+                    ));
+                }
+                let matches: Vec<u32> = (0..num_values)
+                    .filter(|&i| ((raw[i / 8] >> (i % 8)) & 1 != 0) == *target)
+                    .map(|i| i as u32)
+                    .collect();
+                Ok(DictMatch::from_matches(num_values, &matches))
+            }
+            Self::Int32(target) => {
+                DictMatch::from_fixed_width_eq::<4>(raw, num_values, target.to_le_bytes())
+            }
+            Self::Int64(target) => {
+                DictMatch::from_fixed_width_eq::<8>(raw, num_values, target.to_le_bytes())
+            }
+            // Bitwise equality matches `arrow_ord::cmp::eq` (IEEE 754 totalOrder).
+            Self::Float16(target) => {
+                DictMatch::from_fixed_width_eq::<2>(raw, num_values, target.to_le_bytes())
+            }
+            Self::Float(target) => {
+                DictMatch::from_fixed_width_eq::<4>(raw, num_values, target.to_le_bytes())
+            }
+            Self::Double(target) => {
+                DictMatch::from_fixed_width_eq::<8>(raw, num_values, target.to_le_bytes())
+            }
+            Self::ByteArray(target) => {
+                let target = target.as_ref();
+                let mut matches = Vec::new();
+                let mut offset = 0usize;
+                for i in 0..num_values {
+                    let len_end = offset
+                        .checked_add(4)
+                        .ok_or_else(|| general_err!("byte array dictionary offset overflow"))?;
+                    if len_end > raw.len() {
+                        return Err(eof_err!("Dictionary page truncated at entry {i}"));
+                    }
+                    let len = u32::from_le_bytes(raw[offset..len_end].try_into().unwrap()) as usize;
+                    let data_end = len_end
+                        .checked_add(len)
+                        .ok_or_else(|| general_err!("byte array dictionary length overflow"))?;
+                    if data_end > raw.len() {
+                        return Err(eof_err!("Dictionary page truncated at entry {i}"));
+                    }
+                    if &raw[len_end..data_end] == target {
+                        matches.push(i as u32);
+                    }
+                    offset = data_end;
+                }
+                Ok(DictMatch::from_matches(num_values, &matches))
+            }
+            Self::FixedLenByteArray(target) => {
+                let type_len = usize::try_from(col_desc.type_length())
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| {
+                        general_err!(
+                            "invalid FIXED_LEN_BYTE_ARRAY type_length {}",
+                            col_desc.type_length()
+                        )
+                    })?;
+                let target = target.as_ref();
+                let required = num_values
+                    .checked_mul(type_len)
+                    .ok_or_else(|| general_err!("dictionary size overflow"))?;
+                if raw.len() < required {
+                    return Err(eof_err!(
+                        "Dictionary page truncated: need {required} bytes, got {}",
+                        raw.len()
+                    ));
+                }
+                let matches: Vec<u32> = raw[..required]
+                    .chunks_exact(type_len)
+                    .enumerate()
+                    .filter_map(|(i, chunk)| (chunk == target).then_some(i as u32))
+                    .collect();
+                Ok(DictMatch::from_matches(num_values, &matches))
+            }
+        }
     }
 }
 
@@ -405,156 +522,88 @@ impl DictMatch {
             Self::All => true,
         }
     }
-}
 
-fn eval_fixed_width_dict<const N: usize>(
-    raw: &[u8],
-    num_values: usize,
-    target: [u8; N],
-) -> Result<DictMatch> {
-    let required = num_values
-        .checked_mul(N)
-        .ok_or_else(|| general_err!("dictionary size overflow"))?;
-    if raw.len() < required {
-        return Err(eof_err!(
-            "Dictionary page truncated: need {required} bytes, got {}",
-            raw.len()
-        ));
-    }
-    let matches: Vec<u32> = raw[..required]
-        .as_chunks::<N>()
-        .0
-        .iter()
-        .enumerate()
-        .filter_map(|(i, chunk)| (*chunk == target).then_some(i as u32))
-        .collect();
-    Ok(DictMatch::from_matches(num_values, &matches))
-}
-
-fn eval_dict_expr(
-    expr: &BoundExpr,
-    col_desc: &ColumnDescriptor,
-    buf: &Bytes,
-    num_values: usize,
-    encoding: Encoding,
-) -> Result<DictMatch> {
-    if !matches!(
-        encoding,
-        Encoding::PLAIN | Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
-    ) {
-        return Err(nyi_err!(
-            "Invalid/Unsupported encoding type for dictionary: {encoding}"
-        ));
+    fn from_fixed_width_eq<const N: usize>(
+        raw: &[u8],
+        num_values: usize,
+        target: [u8; N],
+    ) -> Result<Self> {
+        let required = num_values
+            .checked_mul(N)
+            .ok_or_else(|| general_err!("dictionary size overflow"))?;
+        if raw.len() < required {
+            return Err(eof_err!(
+                "Dictionary page truncated: need {required} bytes, got {}",
+                raw.len()
+            ));
+        }
+        let matches: Vec<u32> = raw[..required]
+            .as_chunks::<N>()
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(i, chunk)| (*chunk == target).then_some(i as u32))
+            .collect();
+        Ok(Self::from_matches(num_values, &matches))
     }
 
-    match expr {
-        BoundExpr::And(children) => {
-            let mut acc = DictMatch::All;
-            for child in children {
-                acc = acc.and(eval_dict_expr(child, col_desc, buf, num_values, encoding)?);
-                if matches!(acc, DictMatch::None) {
-                    return Ok(DictMatch::None);
+    fn eval_rle(
+        &self,
+        rle: &mut RleDecoder,
+        count: usize,
+        dict_len: u32,
+        out: &mut BooleanBufferBuilder,
+    ) -> Result<()> {
+        fn pack(indices: &[u32], out: &mut BooleanBufferBuilder, mut f: impl FnMut(u32) -> bool) {
+            let (chunks, rem) = indices.as_chunks::<64>();
+            for chunk in chunks {
+                let mut word = 0u64;
+                for (i, &idx) in chunk.iter().enumerate() {
+                    word |= (f(idx) as u64) << i;
                 }
+                out.append_word(word, 64);
             }
-            Ok(acc)
+            if !rem.is_empty() {
+                let mut word = 0u64;
+                for (i, &idx) in rem.iter().enumerate() {
+                    word |= (f(idx) as u64) << i;
+                }
+                out.append_word(word, rem.len());
+            }
         }
-        BoundExpr::Compare {
-            op: CompareOp::Eq,
-            value,
-        } => eval_dict_eq(value, col_desc, buf.as_ref(), num_values),
-    }
-}
 
-fn eval_dict_eq(
-    val: &BoundScalar,
-    col_desc: &ColumnDescriptor,
-    raw: &[u8],
-    num_values: usize,
-) -> Result<DictMatch> {
-    match val {
-        BoundScalar::Null => Ok(DictMatch::None),
-        BoundScalar::Boolean(target) => {
-            let required = num_values.div_ceil(8);
-            if raw.len() < required {
-                return Err(eof_err!(
-                    "Dictionary page truncated: need {required} bytes for {num_values} booleans, got {}",
-                    raw.len()
-                ));
-            }
-            let matches: Vec<u32> = (0..num_values)
-                .filter(|&i| ((raw[i / 8] >> (i % 8)) & 1 != 0) == *target)
-                .map(|i| i as u32)
-                .collect();
-            Ok(DictMatch::from_matches(num_values, &matches))
-        }
-        BoundScalar::Int32(target) => {
-            eval_fixed_width_dict::<4>(raw, num_values, target.to_le_bytes())
-        }
-        BoundScalar::Int64(target) => {
-            eval_fixed_width_dict::<8>(raw, num_values, target.to_le_bytes())
-        }
-        // Bitwise equality matches `arrow_ord::cmp::eq` (IEEE 754 totalOrder).
-        BoundScalar::Float16(target) => {
-            eval_fixed_width_dict::<2>(raw, num_values, target.to_le_bytes())
-        }
-        BoundScalar::Float(target) => {
-            eval_fixed_width_dict::<4>(raw, num_values, target.to_le_bytes())
-        }
-        BoundScalar::Double(target) => {
-            eval_fixed_width_dict::<8>(raw, num_values, target.to_le_bytes())
-        }
-        BoundScalar::ByteArray(target) => {
-            let target = target.as_ref();
-            let mut matches = Vec::new();
-            let mut offset = 0usize;
-            for i in 0..num_values {
-                let len_end = offset
-                    .checked_add(4)
-                    .ok_or_else(|| general_err!("byte array dictionary offset overflow"))?;
-                if len_end > raw.len() {
-                    return Err(eof_err!("Dictionary page truncated at entry {i}"));
+        let visited = rle.visit_runs(count, |run| match run {
+            RleRun::Rle(idx, run_len) => {
+                if idx >= dict_len {
+                    return Err(general_err!(
+                        "Dictionary index {idx} out of bounds for dictionary of length {dict_len}"
+                    ));
                 }
-                let len = u32::from_le_bytes(raw[offset..len_end].try_into().unwrap()) as usize;
-                let data_end = len_end
-                    .checked_add(len)
-                    .ok_or_else(|| general_err!("byte array dictionary length overflow"))?;
-                if data_end > raw.len() {
-                    return Err(eof_err!("Dictionary page truncated at entry {i}"));
-                }
-                if &raw[len_end..data_end] == target {
-                    matches.push(i as u32);
-                }
-                offset = data_end;
+                out.append_n(run_len, self.matches(idx));
+                Ok(())
             }
-            Ok(DictMatch::from_matches(num_values, &matches))
-        }
-        BoundScalar::FixedLenByteArray(target) => {
-            let type_len = usize::try_from(col_desc.type_length())
-                .ok()
-                .filter(|&n| n > 0)
-                .ok_or_else(|| {
-                    general_err!(
-                        "invalid FIXED_LEN_BYTE_ARRAY type_length {}",
-                        col_desc.type_length()
-                    )
-                })?;
-            let target = target.as_ref();
-            let required = num_values
-                .checked_mul(type_len)
-                .ok_or_else(|| general_err!("dictionary size overflow"))?;
-            if raw.len() < required {
-                return Err(eof_err!(
-                    "Dictionary page truncated: need {required} bytes, got {}",
-                    raw.len()
-                ));
+            RleRun::Packed(indices) => {
+                let max_idx = indices.iter().copied().fold(0u32, u32::max);
+                if max_idx >= dict_len {
+                    return Err(general_err!(
+                        "Dictionary index {max_idx} out of bounds for dictionary of length {dict_len}"
+                    ));
+                }
+                match self {
+                    Self::None => out.append_n(indices.len(), false),
+                    Self::All => out.append_n(indices.len(), true),
+                    Self::Single(target) => pack(indices, out, |idx| idx == *target),
+                    Self::Bitmap(bits) => pack(indices, out, |idx| bits.value(idx as usize)),
+                }
+                Ok(())
             }
-            let matches: Vec<u32> = raw[..required]
-                .chunks_exact(type_len)
-                .enumerate()
-                .filter_map(|(i, chunk)| (chunk == target).then_some(i as u32))
-                .collect();
-            Ok(DictMatch::from_matches(num_values, &matches))
+        })?;
+        if visited != count {
+            return Err(general_err!(
+                "Expected {count} dictionary indices, decoded {visited}"
+            ));
         }
+        Ok(())
     }
 }
 
@@ -574,6 +623,28 @@ enum PageFilterDecoder {
         rle: Option<RleDecoder>,
         value_data: Bytes,
     },
+}
+
+impl PageFilterDecoder {
+    fn rle_decoder<'a>(
+        slot: &'a mut Option<RleDecoder>,
+        value_data: &Bytes,
+    ) -> Result<&'a mut RleDecoder> {
+        if slot.is_none() {
+            let bit_width = *value_data
+                .first()
+                .ok_or_else(|| general_err!("dictionary index page is empty"))?;
+            if bit_width > MAX_RLE_DICTIONARY_BIT_WIDTH {
+                return Err(general_err!(
+                    "Invalid or corrupted RLE bit width {bit_width}. Max allowed is {MAX_RLE_DICTIONARY_BIT_WIDTH}"
+                ));
+            }
+            let mut dec = RleDecoder::new(bit_width);
+            dec.set_data(value_data.slice(1..))?;
+            *slot = Some(dec);
+        }
+        Ok(slot.as_mut().unwrap())
+    }
 }
 
 impl FilterValueDecoder {
@@ -616,13 +687,9 @@ impl ColumnValueDecoder for FilterValueDecoder {
         encoding: Encoding,
         _is_sorted: bool,
     ) -> Result<()> {
-        let dict_match = eval_dict_expr(
-            &self.expr,
-            self.col_desc.as_ref(),
-            &buf,
-            num_values as usize,
-            encoding,
-        )?;
+        let dict_match =
+            self.expr
+                .eval_dict(self.col_desc.as_ref(), &buf, num_values as usize, encoding)?;
         self.dict = Some((dict_match, num_values));
         Ok(())
     }
@@ -675,8 +742,8 @@ impl ColumnValueDecoder for FilterValueDecoder {
             }
             PageFilterDecoder::Dict { rle, value_data } => {
                 let (dict_match, dict_len) = self.dict.as_ref().unwrap();
-                let rle = get_or_init_rle(rle, value_data)?;
-                eval_rle_into(rle, num_values, *dict_len, dict_match, out)?;
+                let rle = PageFilterDecoder::rle_decoder(rle, value_data)?;
+                dict_match.eval_rle(rle, num_values, *dict_len, out)?;
             }
         }
         Ok(num_values)
@@ -693,7 +760,7 @@ impl ColumnValueDecoder for FilterValueDecoder {
         match page {
             PageFilterDecoder::Const(_) => Ok(num_values),
             PageFilterDecoder::Dict { rle, value_data } => {
-                let rle = get_or_init_rle(rle, value_data)?;
+                let rle = PageFilterDecoder::rle_decoder(rle, value_data)?;
                 let skipped = rle.skip(num_values)?;
                 if skipped != num_values {
                     return Err(general_err!("Truncated dictionary indices while skipping"));
@@ -1018,87 +1085,6 @@ impl<'a> EncodedFilterEvaluator<'a> {
             }
         }
     }
-}
-
-fn get_or_init_rle<'a>(
-    slot: &'a mut Option<RleDecoder>,
-    value_data: &Bytes,
-) -> Result<&'a mut RleDecoder> {
-    if slot.is_none() {
-        let bit_width = *value_data
-            .first()
-            .ok_or_else(|| general_err!("dictionary index page is empty"))?;
-        if bit_width > MAX_RLE_DICTIONARY_BIT_WIDTH {
-            return Err(general_err!(
-                "Invalid or corrupted RLE bit width {bit_width}. Max allowed is {MAX_RLE_DICTIONARY_BIT_WIDTH}"
-            ));
-        }
-        let mut dec = RleDecoder::new(bit_width);
-        dec.set_data(value_data.slice(1..))?;
-        *slot = Some(dec);
-    }
-    Ok(slot.as_mut().unwrap())
-}
-
-fn pack_matches(indices: &[u32], out: &mut BooleanBufferBuilder, mut f: impl FnMut(u32) -> bool) {
-    let (chunks, rem) = indices.as_chunks::<64>();
-    for chunk in chunks {
-        let mut word = 0u64;
-        for (i, &idx) in chunk.iter().enumerate() {
-            word |= (f(idx) as u64) << i;
-        }
-        out.append_word(word, 64);
-    }
-    if !rem.is_empty() {
-        let mut word = 0u64;
-        for (i, &idx) in rem.iter().enumerate() {
-            word |= (f(idx) as u64) << i;
-        }
-        out.append_word(word, rem.len());
-    }
-}
-
-fn eval_rle_into(
-    rle: &mut RleDecoder,
-    count: usize,
-    dict_len: u32,
-    dict_match: &DictMatch,
-    out: &mut BooleanBufferBuilder,
-) -> Result<()> {
-    let visited = rle.visit_runs(count, |run| match run {
-        RleRun::Rle(idx, run_len) => {
-            if idx >= dict_len {
-                return Err(general_err!(
-                    "Dictionary index {idx} out of bounds for dictionary of length {dict_len}"
-                ));
-            }
-            out.append_n(run_len, dict_match.matches(idx));
-            Ok(())
-        }
-        RleRun::Packed(indices) => {
-            let max_idx = indices.iter().copied().fold(0u32, u32::max);
-            if max_idx >= dict_len {
-                return Err(general_err!(
-                    "Dictionary index {max_idx} out of bounds for dictionary of length {dict_len}"
-                ));
-            }
-            match dict_match {
-                DictMatch::None => out.append_n(indices.len(), false),
-                DictMatch::All => out.append_n(indices.len(), true),
-                DictMatch::Single(target) => pack_matches(indices, out, |idx| idx == *target),
-                DictMatch::Bitmap(bits) => {
-                    pack_matches(indices, out, |idx| bits.value(idx as usize))
-                }
-            }
-            Ok(())
-        }
-    })?;
-    if visited != count {
-        return Err(general_err!(
-            "Expected {count} dictionary indices, decoded {visited}"
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1470,15 +1456,11 @@ mod tests {
             ColumnPath::from("z"),
         );
         let z_expr = eq_arr(FixedSizeBinaryArray::try_from_iter([&[][..]].into_iter()).unwrap());
-        assert!(bind_pushdown_expr(&z_expr, &flba0_desc, &DataType::FixedSizeBinary(0)).is_none());
+        assert!(BoundExpr::bind(&z_expr, &flba0_desc, &DataType::FixedSizeBinary(0)).is_none());
         assert!(
-            eval_dict_eq(
-                &BoundScalar::FixedLenByteArray(Bytes::new()),
-                &flba0_desc,
-                &[],
-                1
-            )
-            .is_err()
+            BoundScalar::FixedLenByteArray(Bytes::new())
+                .eval_dict_eq(&flba0_desc, &[], 1)
+                .is_err()
         );
     }
 

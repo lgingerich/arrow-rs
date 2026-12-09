@@ -27,7 +27,7 @@ use crate::arrow::record_reader::definition_levels::{
     DefinitionLevelBuffer, DefinitionLevelBufferDecoder,
 };
 use crate::arrow::schema::{ParquetField, ParquetFieldType, parquet_to_arrow_field};
-use crate::basic::{Encoding, EncodingMask, PageType, Type as PhysicalType};
+use crate::basic::{Encoding, PageType, Type as PhysicalType};
 use crate::column::reader::GenericColumnReader;
 use crate::column::reader::decoder::{ColumnValueDecoder, RepetitionLevelDecoderImpl};
 use crate::encodings::rle::{MAX_RLE_DICTIONARY_BIT_WIDTH, RleDecoder, RleRun};
@@ -72,44 +72,6 @@ pub(crate) fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool 
                 if !matches!(
                     stat.encoding,
                     Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
-                ) {
-                    return false;
-                }
-            }
-        }
-        return saw_data_page;
-    }
-    false
-}
-
-/// Returns `true` if every data page in `col_meta` uses an encoding supported
-/// natively by [`FilterValueDecoder`] (`RLE_DICTIONARY`, `PLAIN_DICTIONARY`, or `PLAIN`).
-pub(crate) fn is_supported_for_encoded_filter(col_meta: &ColumnChunkMetaData) -> bool {
-    if is_all_dictionary_encoded(col_meta) {
-        return true;
-    }
-    if let Some(mask) = col_meta.page_encoding_stats_mask() {
-        let supported = EncodingMask::new_from_encodings(
-            [
-                Encoding::PLAIN,
-                Encoding::PLAIN_DICTIONARY,
-                Encoding::RLE_DICTIONARY,
-            ]
-            .iter(),
-        );
-        let bits = mask.as_i32();
-        return bits != 0 && (bits & !supported.as_i32()) == 0;
-    }
-    if let Some(stats) = col_meta.page_encoding_stats() {
-        let mut saw_data_page = false;
-        for stat in stats {
-            if stat.count > 0
-                && matches!(stat.page_type, PageType::DATA_PAGE | PageType::DATA_PAGE_V2)
-            {
-                saw_data_page = true;
-                if !matches!(
-                    stat.encoding,
-                    Encoding::PLAIN | Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
                 ) {
                     return false;
                 }
@@ -598,9 +560,9 @@ fn eval_dict_eq(
     }
 }
 
-/// [`ColumnValueDecoder`] that evaluates a [`BoundExpr`] directly on encoded
-/// Parquet pages (`RLE_DICTIONARY`, `PLAIN_DICTIONARY`, and `PLAIN`) into a
-/// [`BooleanBufferBuilder`] without materializing Arrow arrays.
+/// [`ColumnValueDecoder`] that evaluates a [`BoundExpr`] directly on dictionary-encoded
+/// Parquet pages (`RLE_DICTIONARY` / `PLAIN_DICTIONARY`) into a [`BooleanBufferBuilder`]
+/// without materializing Arrow arrays.
 struct FilterValueDecoder {
     col_desc: ColumnDescPtr,
     expr: BoundExpr,
@@ -614,11 +576,6 @@ enum PageFilterDecoder {
     Dict {
         rle: Option<RleDecoder>,
         value_data: Bytes,
-    },
-    Plain {
-        data: Bytes,
-        /// Byte offset for all physical types except `BOOLEAN` (bit offset).
-        offset: usize,
     },
 }
 
@@ -699,7 +656,6 @@ impl ColumnValueDecoder for FilterValueDecoder {
                     }
                 }
             }
-            Encoding::PLAIN => PageFilterDecoder::Plain { data, offset: 0 },
             other => {
                 return Err(nyi_err!(
                     "Unsupported encoding {other} for encoded filter pushdown"
@@ -733,16 +689,6 @@ impl ColumnValueDecoder for FilterValueDecoder {
                     out,
                 )?;
             }
-            PageFilterDecoder::Plain { data, offset } => {
-                eval_plain_expr(
-                    &self.expr,
-                    self.col_desc.as_ref(),
-                    data.as_ref(),
-                    offset,
-                    num_values,
-                    out,
-                )?;
-            }
         }
         Ok(num_values)
     }
@@ -765,322 +711,7 @@ impl ColumnValueDecoder for FilterValueDecoder {
                 }
                 Ok(skipped)
             }
-            PageFilterDecoder::Plain { data, offset } => {
-                skip_plain(self.col_desc.as_ref(), data.as_ref(), offset, num_values)?;
-                Ok(num_values)
-            }
         }
-    }
-}
-
-fn eval_plain_expr(
-    expr: &BoundExpr,
-    col_desc: &ColumnDescriptor,
-    raw: &[u8],
-    offset: &mut usize,
-    num_values: usize,
-    out: &mut BooleanBufferBuilder,
-) -> Result<()> {
-    match expr {
-        BoundExpr::Compare {
-            op: CompareOp::Eq,
-            value,
-        } => eval_plain_eq(value, col_desc, raw, offset, num_values, out),
-        BoundExpr::And(children) if children.is_empty() => {
-            skip_plain(col_desc, raw, offset, num_values)?;
-            out.append_n(num_values, true);
-            Ok(())
-        }
-        BoundExpr::And(children) if children.len() == 1 => {
-            eval_plain_expr(&children[0], col_desc, raw, offset, num_values, out)
-        }
-        BoundExpr::And(children) => {
-            let start_offset = *offset;
-            let mut acc_builder = BooleanBufferBuilder::new(num_values);
-            eval_plain_expr(
-                &children[0],
-                col_desc,
-                raw,
-                offset,
-                num_values,
-                &mut acc_builder,
-            )?;
-            let mut acc = acc_builder.finish();
-            let end_offset = *offset;
-            for child in &children[1..] {
-                let mut child_offset = start_offset;
-                let mut child_builder = BooleanBufferBuilder::new(num_values);
-                eval_plain_expr(
-                    child,
-                    col_desc,
-                    raw,
-                    &mut child_offset,
-                    num_values,
-                    &mut child_builder,
-                )?;
-                acc = &acc & &child_builder.finish();
-            }
-            *offset = end_offset;
-            out.append_buffer(&acc);
-            Ok(())
-        }
-    }
-}
-
-fn eval_plain_fixed_width<const N: usize>(
-    raw: &[u8],
-    offset: &mut usize,
-    num_values: usize,
-    target: [u8; N],
-    out: &mut BooleanBufferBuilder,
-) -> Result<()> {
-    let bytes_needed = num_values
-        .checked_mul(N)
-        .ok_or_else(|| general_err!("plain page size overflow"))?;
-    let end = offset
-        .checked_add(bytes_needed)
-        .ok_or_else(|| general_err!("plain page offset overflow"))?;
-    if end > raw.len() {
-        return Err(eof_err!(
-            "PLAIN page truncated: need {end} bytes, got {}",
-            raw.len()
-        ));
-    }
-    let slice = &raw[*offset..end];
-    let (items, _) = slice.as_chunks::<N>();
-    let (chunks, rem) = items.as_chunks::<64>();
-    for chunk in chunks {
-        let mut word = 0u64;
-        for (i, item) in chunk.iter().enumerate() {
-            word |= ((*item == target) as u64) << i;
-        }
-        out.append_word(word, 64);
-    }
-    if !rem.is_empty() {
-        let mut word = 0u64;
-        for (i, item) in rem.iter().enumerate() {
-            word |= ((*item == target) as u64) << i;
-        }
-        out.append_word(word, rem.len());
-    }
-    *offset = end;
-    Ok(())
-}
-
-fn eval_plain_eq(
-    val: &BoundScalar,
-    col_desc: &ColumnDescriptor,
-    raw: &[u8],
-    offset: &mut usize,
-    num_values: usize,
-    out: &mut BooleanBufferBuilder,
-) -> Result<()> {
-    match val {
-        BoundScalar::Null => {
-            skip_plain(col_desc, raw, offset, num_values)?;
-            out.append_n(num_values, false);
-            Ok(())
-        }
-        BoundScalar::Boolean(target) => {
-            let end_bit = offset
-                .checked_add(num_values)
-                .ok_or_else(|| general_err!("plain boolean offset overflow"))?;
-            let required_bytes = end_bit.div_ceil(8);
-            if required_bytes > raw.len() {
-                return Err(eof_err!(
-                    "PLAIN boolean page truncated: need {required_bytes} bytes, got {}",
-                    raw.len()
-                ));
-            }
-            for bit in *offset..end_bit {
-                let b = (raw[bit / 8] >> (bit % 8)) & 1 != 0;
-                out.append(b == *target);
-            }
-            *offset = end_bit;
-            Ok(())
-        }
-        BoundScalar::Int32(target) => {
-            eval_plain_fixed_width::<4>(raw, offset, num_values, target.to_le_bytes(), out)
-        }
-        BoundScalar::Int64(target) => {
-            eval_plain_fixed_width::<8>(raw, offset, num_values, target.to_le_bytes(), out)
-        }
-        BoundScalar::Float16(target) => {
-            eval_plain_fixed_width::<2>(raw, offset, num_values, target.to_le_bytes(), out)
-        }
-        BoundScalar::Float(target) => {
-            eval_plain_fixed_width::<4>(raw, offset, num_values, target.to_le_bytes(), out)
-        }
-        BoundScalar::Double(target) => {
-            eval_plain_fixed_width::<8>(raw, offset, num_values, target.to_le_bytes(), out)
-        }
-        BoundScalar::ByteArray(target) => {
-            let target = target.as_ref();
-            let mut pos = *offset;
-            let mut word = 0u64;
-            let mut bit = 0usize;
-            for i in 0..num_values {
-                let len_end = pos
-                    .checked_add(4)
-                    .ok_or_else(|| general_err!("plain byte array offset overflow"))?;
-                if len_end > raw.len() {
-                    return Err(eof_err!("PLAIN byte array page truncated at value {i}"));
-                }
-                let len = u32::from_le_bytes(raw[pos..len_end].try_into().unwrap()) as usize;
-                let data_end = len_end
-                    .checked_add(len)
-                    .ok_or_else(|| general_err!("plain byte array length overflow"))?;
-                if data_end > raw.len() {
-                    return Err(eof_err!("PLAIN byte array page truncated at value {i}"));
-                }
-                word |= ((&raw[len_end..data_end] == target) as u64) << bit;
-                bit += 1;
-                if bit == 64 {
-                    out.append_word(word, 64);
-                    word = 0;
-                    bit = 0;
-                }
-                pos = data_end;
-            }
-            if bit > 0 {
-                out.append_word(word, bit);
-            }
-            *offset = pos;
-            Ok(())
-        }
-        BoundScalar::FixedLenByteArray(target) => {
-            let type_len = usize::try_from(col_desc.type_length())
-                .ok()
-                .filter(|&n| n > 0)
-                .ok_or_else(|| {
-                    general_err!(
-                        "invalid FIXED_LEN_BYTE_ARRAY type_length {}",
-                        col_desc.type_length()
-                    )
-                })?;
-            let bytes_needed = num_values
-                .checked_mul(type_len)
-                .ok_or_else(|| general_err!("plain FLBA size overflow"))?;
-            let end = offset
-                .checked_add(bytes_needed)
-                .ok_or_else(|| general_err!("plain FLBA offset overflow"))?;
-            if end > raw.len() {
-                return Err(eof_err!(
-                    "PLAIN FLBA page truncated: need {end} bytes, got {}",
-                    raw.len()
-                ));
-            }
-            let target = target.as_ref();
-            let mut word = 0u64;
-            let mut bit = 0usize;
-            for chunk in raw[*offset..end].chunks_exact(type_len) {
-                word |= ((chunk == target) as u64) << bit;
-                bit += 1;
-                if bit == 64 {
-                    out.append_word(word, 64);
-                    word = 0;
-                    bit = 0;
-                }
-            }
-            if bit > 0 {
-                out.append_word(word, bit);
-            }
-            *offset = end;
-            Ok(())
-        }
-    }
-}
-
-fn skip_plain(
-    col_desc: &ColumnDescriptor,
-    raw: &[u8],
-    offset: &mut usize,
-    num_values: usize,
-) -> Result<()> {
-    match col_desc.physical_type() {
-        PhysicalType::BOOLEAN => {
-            let end_bit = offset
-                .checked_add(num_values)
-                .ok_or_else(|| general_err!("plain boolean skip overflow"))?;
-            if end_bit.div_ceil(8) > raw.len() {
-                return Err(eof_err!("PLAIN boolean page truncated while skipping"));
-            }
-            *offset = end_bit;
-            Ok(())
-        }
-        PhysicalType::INT32 | PhysicalType::FLOAT => {
-            let end = offset
-                .checked_add(
-                    num_values
-                        .checked_mul(4)
-                        .ok_or_else(|| general_err!("overflow"))?,
-                )
-                .ok_or_else(|| general_err!("overflow"))?;
-            if end > raw.len() {
-                return Err(eof_err!("PLAIN page truncated while skipping"));
-            }
-            *offset = end;
-            Ok(())
-        }
-        PhysicalType::INT64 | PhysicalType::DOUBLE => {
-            let end = offset
-                .checked_add(
-                    num_values
-                        .checked_mul(8)
-                        .ok_or_else(|| general_err!("overflow"))?,
-                )
-                .ok_or_else(|| general_err!("overflow"))?;
-            if end > raw.len() {
-                return Err(eof_err!("PLAIN page truncated while skipping"));
-            }
-            *offset = end;
-            Ok(())
-        }
-        PhysicalType::FIXED_LEN_BYTE_ARRAY => {
-            let type_len = usize::try_from(col_desc.type_length())
-                .ok()
-                .filter(|&n| n > 0)
-                .ok_or_else(|| {
-                    general_err!(
-                        "invalid FIXED_LEN_BYTE_ARRAY type_length {}",
-                        col_desc.type_length()
-                    )
-                })?;
-            let end = offset
-                .checked_add(
-                    num_values
-                        .checked_mul(type_len)
-                        .ok_or_else(|| general_err!("overflow"))?,
-                )
-                .ok_or_else(|| general_err!("overflow"))?;
-            if end > raw.len() {
-                return Err(eof_err!("PLAIN FLBA page truncated while skipping"));
-            }
-            *offset = end;
-            Ok(())
-        }
-        PhysicalType::BYTE_ARRAY => {
-            let mut pos = *offset;
-            for i in 0..num_values {
-                let len_end = pos
-                    .checked_add(4)
-                    .ok_or_else(|| general_err!("plain byte array skip overflow"))?;
-                if len_end > raw.len() {
-                    return Err(eof_err!("PLAIN byte array truncated while skipping {i}"));
-                }
-                let len = u32::from_le_bytes(raw[pos..len_end].try_into().unwrap()) as usize;
-                let data_end = len_end
-                    .checked_add(len)
-                    .ok_or_else(|| general_err!("plain byte array skip length overflow"))?;
-                if data_end > raw.len() {
-                    return Err(eof_err!("PLAIN byte array truncated while skipping {i}"));
-                }
-                pos = data_end;
-            }
-            *offset = pos;
-            Ok(())
-        }
-        PhysicalType::INT96 => Err(nyi_err!("Unsupported physical type INT96 for PLAIN skip")),
     }
 }
 
@@ -1738,112 +1369,106 @@ mod tests {
         let prior =
             RowSelection::from_boolean_buffer(BooleanBuffer::collect_bool(n, |i| i % 2 == 0));
 
-        for dict_enabled in [true, false] {
-            let data = write_parquet(
-                &batch,
-                WriterProperties::builder()
-                    .set_dictionary_enabled(dict_enabled)
-                    .build(),
+        let data = write_parquet(
+            &batch,
+            WriterProperties::builder()
+                .set_dictionary_enabled(true)
+                .build(),
+        );
+        let meta = ArrowReaderMetadata::load(&data, Default::default()).unwrap();
+        let ps = meta.parquet_schema();
+
+        let cases: Vec<(usize, PushdownExpr, Vec<Option<i32>>)> = vec![
+            (
+                1,
+                eq_i32(20),
+                ids_where(n, |i| i % 2 == 0 && c_i32[i] == Some(20)),
+            ),
+            (
+                1,
+                PushdownExpr::eq(Scalar::new(new_null_array(&DataType::Int32, 1))),
+                vec![],
+            ),
+            (
+                2,
+                eq_i64(2000),
+                ids_where(n, |i| i % 2 == 0 && c_i64[i] == Some(2000)),
+            ),
+            (
+                3,
+                eq_arr(Float32Array::from(vec![0.0_f32])),
+                ids_where(n, |i| {
+                    i % 2 == 0 && c_f32[i].is_some_and(|x| x.to_bits() == 0.0_f32.to_bits())
+                }),
+            ),
+            (
+                3,
+                eq_arr(Float32Array::from(vec![f32::NAN])),
+                ids_where(n, |i| {
+                    i % 2 == 0 && c_f32[i].is_some_and(|x| x.to_bits() == f32::NAN.to_bits())
+                }),
+            ),
+            (
+                4,
+                eq_arr(Float64Array::from(vec![-0.0_f64])),
+                ids_where(n, |i| {
+                    i % 2 == 0 && c_f64[i].is_some_and(|x| x.to_bits() == (-0.0_f64).to_bits())
+                }),
+            ),
+            (
+                5,
+                eq_arr(Float16Array::from(vec![f16::NAN])),
+                ids_where(n, |i| {
+                    i % 2 == 0 && c_f16[i].is_some_and(|x| x.to_bits() == f16::NAN.to_bits())
+                }),
+            ),
+            (
+                6,
+                eq_arr(
+                    FixedSizeBinaryArray::try_from_iter([b"bbbb".as_slice()].into_iter()).unwrap(),
+                ),
+                ids_where(n, |i| i % 2 == 0 && flba_vals[i] == Some(*b"bbbb")),
+            ),
+            (
+                7,
+                eq_arr(Int8Array::from(vec![-1i8])),
+                ids_where(n, |i| i % 2 == 0 && c_i8[i] == Some(-1)),
+            ),
+            (
+                8,
+                eq_arr(UInt32Array::from(vec![u32::MAX])),
+                ids_where(n, |i| i % 2 == 0 && c_u32[i] == Some(u32::MAX)),
+            ),
+            (
+                9,
+                eq_arr(Date32Array::from(vec![200])),
+                ids_where(n, |i| i % 2 == 0 && c_d32[i] == Some(200)),
+            ),
+            (
+                10,
+                eq_arr(TimestampMicrosecondArray::from(vec![2_000_000i64])),
+                ids_where(n, |i| i % 2 == 0 && c_ts[i] == Some(2_000_000)),
+            ),
+            (
+                11,
+                eq_arr(StringViewArray::from(vec!["hit"])),
+                ids_where(n, |i| i % 2 == 0 && c_sv[i] == Some("hit")),
+            ),
+        ];
+
+        for (col, expr, expected) in cases {
+            assert_eq!(
+                read_ids(
+                    data.clone(),
+                    RowFilter::new(vec![panic_on_eval(ProjectionMask::leaves(ps, [col]), expr)]),
+                    Some(prior.clone()),
+                    None,
+                    RowSelectionPolicy::Mask,
+                    false,
+                ),
+                expected,
+                "col={col}"
             );
-            let meta = ArrowReaderMetadata::load(&data, Default::default()).unwrap();
-            let ps = meta.parquet_schema();
-
-            let cases: Vec<(usize, PushdownExpr, Vec<Option<i32>>)> = vec![
-                (
-                    1,
-                    eq_i32(20),
-                    ids_where(n, |i| i % 2 == 0 && c_i32[i] == Some(20)),
-                ),
-                (
-                    1,
-                    PushdownExpr::eq(Scalar::new(new_null_array(&DataType::Int32, 1))),
-                    vec![],
-                ),
-                (
-                    2,
-                    eq_i64(2000),
-                    ids_where(n, |i| i % 2 == 0 && c_i64[i] == Some(2000)),
-                ),
-                (
-                    3,
-                    eq_arr(Float32Array::from(vec![0.0_f32])),
-                    ids_where(n, |i| {
-                        i % 2 == 0 && c_f32[i].is_some_and(|x| x.to_bits() == 0.0_f32.to_bits())
-                    }),
-                ),
-                (
-                    3,
-                    eq_arr(Float32Array::from(vec![f32::NAN])),
-                    ids_where(n, |i| {
-                        i % 2 == 0 && c_f32[i].is_some_and(|x| x.to_bits() == f32::NAN.to_bits())
-                    }),
-                ),
-                (
-                    4,
-                    eq_arr(Float64Array::from(vec![-0.0_f64])),
-                    ids_where(n, |i| {
-                        i % 2 == 0 && c_f64[i].is_some_and(|x| x.to_bits() == (-0.0_f64).to_bits())
-                    }),
-                ),
-                (
-                    5,
-                    eq_arr(Float16Array::from(vec![f16::NAN])),
-                    ids_where(n, |i| {
-                        i % 2 == 0 && c_f16[i].is_some_and(|x| x.to_bits() == f16::NAN.to_bits())
-                    }),
-                ),
-                (
-                    6,
-                    eq_arr(
-                        FixedSizeBinaryArray::try_from_iter([b"bbbb".as_slice()].into_iter())
-                            .unwrap(),
-                    ),
-                    ids_where(n, |i| i % 2 == 0 && flba_vals[i] == Some(*b"bbbb")),
-                ),
-                (
-                    7,
-                    eq_arr(Int8Array::from(vec![-1i8])),
-                    ids_where(n, |i| i % 2 == 0 && c_i8[i] == Some(-1)),
-                ),
-                (
-                    8,
-                    eq_arr(UInt32Array::from(vec![u32::MAX])),
-                    ids_where(n, |i| i % 2 == 0 && c_u32[i] == Some(u32::MAX)),
-                ),
-                (
-                    9,
-                    eq_arr(Date32Array::from(vec![200])),
-                    ids_where(n, |i| i % 2 == 0 && c_d32[i] == Some(200)),
-                ),
-                (
-                    10,
-                    eq_arr(TimestampMicrosecondArray::from(vec![2_000_000i64])),
-                    ids_where(n, |i| i % 2 == 0 && c_ts[i] == Some(2_000_000)),
-                ),
-                (
-                    11,
-                    eq_arr(StringViewArray::from(vec!["hit"])),
-                    ids_where(n, |i| i % 2 == 0 && c_sv[i] == Some("hit")),
-                ),
-            ];
-
-            for (col, expr, expected) in cases {
-                assert_eq!(
-                    read_ids(
-                        data.clone(),
-                        RowFilter::new(vec![panic_on_eval(
-                            ProjectionMask::leaves(ps, [col]),
-                            expr
-                        )]),
-                        Some(prior.clone()),
-                        None,
-                        RowSelectionPolicy::Mask,
-                        false,
-                    ),
-                    expected,
-                    "dict_enabled={dict_enabled}, col={col}"
-                );
-            }
         }
 
         // Zero-length FLBA is rejected by bind_pushdown_expr and eval_dict_eq.
@@ -1997,15 +1622,14 @@ mod tests {
         );
         assert!(calls.swap(0, Ordering::Relaxed) > 0);
 
-        let delta_data = write_parquet(
+        let plain_data = write_parquet(
             &batch,
             WriterProperties::builder()
                 .set_dictionary_enabled(false)
-                .set_column_encoding(ColumnPath::from("a"), Encoding::DELTA_BYTE_ARRAY)
                 .build(),
         );
         let calls_c = Arc::clone(&calls);
-        let delta_pred = ArrowPredicateFn::new(mask_a, move |b| {
+        let plain_pred = ArrowPredicateFn::new(mask_a, move |b| {
             calls_c.fetch_add(1, Ordering::Relaxed);
             Ok(b.column(0)
                 .as_string::<i32>()
@@ -2016,8 +1640,8 @@ mod tests {
         .with_pushdown_expr(eq_str("k2"));
         assert_eq!(
             read_ids(
-                delta_data,
-                RowFilter::new(vec![Box::new(delta_pred)]),
+                plain_data,
+                RowFilter::new(vec![Box::new(plain_pred)]),
                 None,
                 None,
                 RowSelectionPolicy::Selectors,
@@ -2025,9 +1649,9 @@ mod tests {
             ),
             ids_where(n, |i| a_vals[i] == Some("k2"))
         );
-        assert!(calls.load(Ordering::Relaxed) > 0);
+        assert!(calls.swap(0, Ordering::Relaxed) > 0);
 
-        // Single-value dict with sparse offset index + mixed dict/PLAIN overflow row groups.
+        // Single-value dict with sparse offset index + mixed dict/PLAIN overflow fallback.
         let mixed_vals: Vec<Option<String>> = (0..200)
             .map(|i| {
                 if i < 100 {
@@ -2067,9 +1691,6 @@ mod tests {
         assert!(!is_all_dictionary_encoded(
             meta.metadata().row_group(1).column(1)
         ));
-        assert!(is_supported_for_encoded_filter(
-            meta.metadata().row_group(1).column(1)
-        ));
 
         let mask = ProjectionMask::leaves(meta.parquet_schema(), [1]);
         let sparse_sel = RowSelection::from(vec![
@@ -2081,10 +1702,21 @@ mod tests {
             !(40..120).contains(&i) && mixed_vals[i].as_deref() == Some("sole")
         });
         for use_push in [false, true] {
+            let eval_calls = Arc::new(AtomicUsize::new(0));
+            let eval_calls_c = Arc::clone(&eval_calls);
+            let pred = ArrowPredicateFn::new(mask.clone(), move |b| {
+                eval_calls_c.fetch_add(1, Ordering::Relaxed);
+                Ok(b.column(0)
+                    .as_string::<i32>()
+                    .iter()
+                    .map(|v| Some(v == Some("sole")))
+                    .collect())
+            })
+            .with_pushdown_expr(eq_str("sole"));
             assert_eq!(
                 read_ids(
                     mixed_data.clone(),
-                    RowFilter::new(vec![panic_on_eval(mask.clone(), eq_str("sole"))]),
+                    RowFilter::new(vec![Box::new(pred)]),
                     Some(sparse_sel.clone()),
                     None,
                     RowSelectionPolicy::Auto { threshold: 32 },
@@ -2092,6 +1724,7 @@ mod tests {
                 ),
                 expected_mixed
             );
+            assert!(eval_calls.load(Ordering::Relaxed) > 0);
         }
     }
 }

@@ -1398,9 +1398,9 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
                 if let Some(expr) = predicate.pushdown_expr()
                     && let Some(leaf_idx) =
                         encoded_filter::single_leaf_column(predicate.projection(), parquet_schema)
-                    && reader.row_groups().all(|rg| {
-                        encoded_filter::is_supported_for_encoded_filter(rg.column(leaf_idx))
-                    })
+                    && reader
+                        .row_groups()
+                        .all(|rg| encoded_filter::is_all_dictionary_encoded(rg.column(leaf_idx)))
                     && let Some(arrow_type) = encoded_filter::resolve_leaf_arrow_type(
                         fields.as_deref(),
                         parquet_schema.column(leaf_idx).as_ref(),

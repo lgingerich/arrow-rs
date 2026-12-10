@@ -59,11 +59,11 @@ impl FrseEncoder {
     pub(crate) fn flush_vec(&mut self) -> Result<Vec<u8>> {
         let raw = self.values.len() + self.offsets.len().saturating_sub(1);
         let input = EncodeInput::offsets(&self.values, &self.offsets);
-        let block = self
+        let buf = self
             .codec
             .encode_with(input)
             .map_err(|e| general_err!("FRSE encode error: {e}"))?;
-        let out = block.to_bytes();
+        let out = buf.into_inner();
         if raw > 0 {
             self.last_compression_ratio = Some((out.len() as f64) / (raw as f64));
         }

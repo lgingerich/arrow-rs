@@ -779,7 +779,7 @@ impl ByteViewArrayDecoderDelta {
 
 /// Decoder from [`Encoding::FRSE`] to [`ViewBuffer`]
 pub struct ByteViewArrayDecoderFrse {
-    block: frse::FrseBlock,
+    page: frse::FrseBuf<Bytes>,
     validate_utf8: bool,
     dict_cache: Option<FrseByteViewDictCache>,
     data_scratch: Vec<u8>,
@@ -800,12 +800,12 @@ impl ByteViewArrayDecoderFrse {
         num_values: Option<usize>,
         validate_utf8: bool,
     ) -> Result<Self> {
-        let block =
-            crate::encodings::decoding::frse_decoder::open_frse_page(&data, num_levels, num_values)?;
-        let row_count = block.row_count() as usize;
+        let page =
+            crate::encodings::decoding::frse_decoder::open_frse_page(data, num_levels, num_values)?;
+        let row_count = page.as_page().row_count() as usize;
 
         Ok(Self {
-            block,
+            page,
             validate_utf8,
             dict_cache: None,
             data_scratch: Vec::new(),
@@ -816,42 +816,76 @@ impl ByteViewArrayDecoderFrse {
     }
 
     fn build_dict_cache(
-        export: &frse::WholeDictionaryExport<'_>,
+        page: &frse::FrseBuf<Bytes>,
+        wd: &frse::WholeDictView<'_>,
         validate_utf8: bool,
     ) -> Result<FrseByteViewDictCache> {
-        let dict_data = export.dictionary_data();
-        let dict_offsets = export.dictionary_offsets();
-        if validate_utf8 {
-            super::byte_array::validate_utf8_offsets(dict_data, dict_offsets)?;
-        }
-
-        let mut dict_views = Vec::with_capacity(export.dictionary_count() as usize);
+        let dict_count = wd.dictionary_count();
+        let mut dict_views = Vec::with_capacity(dict_count as usize);
         let mut any_long = false;
-        for pair in dict_offsets.windows(2) {
-            let s = pair[0] as usize;
-            let e = pair[1] as usize;
-            let bytes = &dict_data[s..e];
-            if bytes.len() > 12 {
-                any_long = true;
-            }
-            dict_views.push(make_view(bytes, 0, pair[0]));
-        }
 
-        let dict_buffer = if any_long {
-            if dict_data.len() > i32::MAX as usize {
-                return Err(general_err!(
-                    "Invalid FRSE page: dictionary buffer exceeds i32::MAX"
-                ));
+        if let (Some(dict_data), Some(flat_range)) = (wd.dictionary_data(), wd.flat_bytes_range()) {
+            if validate_utf8 {
+                super::byte_array::validate_utf8_whole_dict(wd)?;
             }
-            Some(Buffer::from_slice_ref(dict_data))
+            for id in 0..dict_count {
+                let s = wd.dictionary_offset(id).unwrap();
+                let e = wd.dictionary_offset(id + 1).unwrap();
+                let bytes = &dict_data[s as usize..e as usize];
+                if bytes.len() > 12 {
+                    any_long = true;
+                }
+                dict_views.push(make_view(bytes, 0, s));
+            }
+
+            let dict_buffer = if any_long {
+                if dict_data.len() > i32::MAX as usize {
+                    return Err(general_err!(
+                        "Invalid FRSE page: dictionary buffer exceeds i32::MAX"
+                    ));
+                }
+                // Zero-copy slice of the Parquet page's backing `Bytes` into an Arrow `Buffer`.
+                Some(Buffer::from(page.inner().slice(flat_range)))
+            } else {
+                None
+            };
+
+            Ok(FrseByteViewDictCache {
+                dict_views,
+                dict_buffer,
+            })
         } else {
-            None
-        };
+            let mut dict_data = Vec::new();
+            let mut dict_offsets = Vec::new();
+            wd.materialize_dict(&mut dict_data, &mut dict_offsets);
+            if validate_utf8 {
+                super::byte_array::validate_utf8_offsets(&dict_data, &dict_offsets)?;
+            }
+            for pair in dict_offsets.windows(2) {
+                let s = pair[0];
+                let e = pair[1];
+                let bytes = &dict_data[s as usize..e as usize];
+                if bytes.len() > 12 {
+                    any_long = true;
+                }
+                dict_views.push(make_view(bytes, 0, s));
+            }
+            let dict_buffer = if any_long {
+                if dict_data.len() > i32::MAX as usize {
+                    return Err(general_err!(
+                        "Invalid FRSE page: dictionary buffer exceeds i32::MAX"
+                    ));
+                }
+                Some(Buffer::from_vec(dict_data))
+            } else {
+                None
+            };
 
-        Ok(FrseByteViewDictCache {
-            dict_views,
-            dict_buffer,
-        })
+            Ok(FrseByteViewDictCache {
+                dict_views,
+                dict_buffer,
+            })
+        }
     }
 
     fn read(&mut self, output: &mut ViewBuffer, len: usize) -> Result<usize> {
@@ -866,12 +900,13 @@ impl ByteViewArrayDecoderFrse {
         let end = u32::try_from(self.offset + to_read)
             .map_err(|_| general_err!("Invalid FRSE page: row offset overflow"))?;
 
-        if let Some(export) = self.block.as_whole_dictionary() {
+        let page = self.page.as_page();
+        if let Some(wd) = page.whole_dictionary() {
             let cache = match &self.dict_cache {
                 Some(cache) => cache,
                 None => self
                     .dict_cache
-                    .insert(Self::build_dict_cache(&export, self.validate_utf8)?),
+                    .insert(Self::build_dict_cache(&self.page, &wd, self.validate_utf8)?),
             };
             let dict_views = cache.dict_views.as_slice();
 
@@ -888,7 +923,7 @@ impl ByteViewArrayDecoderFrse {
             };
 
             output.views.reserve(to_read);
-            let std::ops::ControlFlow::Continue(()) = export
+            let std::ops::ControlFlow::Continue(()) = wd
                 .try_for_each_id_chunk(start..end, |ids| {
                     if buffer_id == 0 {
                         output
@@ -913,8 +948,7 @@ impl ByteViewArrayDecoderFrse {
         } else {
             let data_scratch = &mut self.data_scratch;
             let offsets_scratch = &mut self.offsets_scratch;
-            self.block
-                .decode()
+            page.decode()
                 .range(start..end, data_scratch, offsets_scratch)
                 .map_err(|e| general_err!("FRSE decode error: {e}"))?;
 
@@ -1088,10 +1122,10 @@ mod tests {
         assert_eq!(decoder.max_remaining_values, 2);
     }
 
-    fn encode_frse_page(rows: &[&[u8]]) -> (Bytes, frse::FrseBlock) {
-        let block = frse::FrseCodec::default().encode(rows).unwrap();
-        let bytes = Bytes::from(block.to_bytes());
-        (bytes, block)
+    fn encode_frse_page(rows: &[&[u8]]) -> (Bytes, frse::FrseBuf<Vec<u8>>) {
+        let buf = frse::FrseCodec::default().encode(rows).unwrap();
+        let bytes = Bytes::copy_from_slice(buf.as_bytes());
+        (bytes, buf)
     }
 
     #[test]
@@ -1107,9 +1141,9 @@ mod tests {
         let rows: Vec<&[u8]> = (0..250)
             .map(|i| dict_entries[i % dict_entries.len()])
             .collect();
-        let (page, block) = encode_frse_page(&rows);
+        let (page, buf) = encode_frse_page(&rows);
         assert!(
-            block.as_whole_dictionary().is_some(),
+            buf.as_page().whole_dictionary().is_some(),
             "expected WholeDictionary FRSE block"
         );
 
@@ -1178,8 +1212,8 @@ mod tests {
         let rows: Vec<&[u8]> = (0..160)
             .map(|i| dict_entries[i % dict_entries.len()])
             .collect();
-        let (page, block) = encode_frse_page(&rows);
-        assert!(block.as_whole_dictionary().is_some());
+        let (page, buf) = encode_frse_page(&rows);
+        assert!(buf.as_page().whole_dictionary().is_some());
 
         let mut decoder =
             ByteViewArrayDecoderFrse::new(page, rows.len(), Some(rows.len()), true).unwrap();
@@ -1208,8 +1242,8 @@ mod tests {
         let rows: Vec<&[u8]> = (0..150)
             .map(|i| dict_entries[i % dict_entries.len()])
             .collect();
-        let (page, block) = encode_frse_page(&rows);
-        assert!(block.as_whole_dictionary().is_some());
+        let (page, buf) = encode_frse_page(&rows);
+        assert!(buf.as_page().whole_dictionary().is_some());
 
         // Page open and skip are lazy; invalid UTF-8 is rejected on first read().
         let mut decoder =
@@ -1248,8 +1282,8 @@ mod tests {
         let rows: Vec<&[u8]> = (0..180)
             .map(|i| dict_entries[i % dict_entries.len()])
             .collect();
-        let (page, block) = encode_frse_page(&rows);
-        assert!(block.whole_dictionary_count().is_some());
+        let (page, buf) = encode_frse_page(&rows);
+        assert!(buf.as_page().whole_dictionary().is_some());
 
         // Skipping the entire page never materializes dict_cache.
         let mut skip_decoder =
@@ -1345,9 +1379,9 @@ mod tests {
         // Short-only (<= 12B) unique rows -> Framed mode, no Buffer attached.
         let short_owned: Vec<String> = (0..200).map(|i| format!("k{i:04}")).collect();
         let short_rows: Vec<&[u8]> = short_owned.iter().map(|s| s.as_bytes()).collect();
-        let (short_page, short_block) = encode_frse_page(&short_rows);
+        let (short_page, short_buf) = encode_frse_page(&short_rows);
         assert!(
-            short_block.as_whole_dictionary().is_none(),
+            short_buf.as_page().whole_dictionary().is_none(),
             "expected non-WholeDictionary FRSE block for unique short strings"
         );
 
@@ -1386,9 +1420,9 @@ mod tests {
             })
             .collect();
         let mixed_rows: Vec<&[u8]> = mixed_owned.iter().map(|s| s.as_bytes()).collect();
-        let (mixed_page, mixed_block) = encode_frse_page(&mixed_rows);
+        let (mixed_page, mixed_buf) = encode_frse_page(&mixed_rows);
         assert!(
-            mixed_block.as_whole_dictionary().is_none(),
+            mixed_buf.as_page().whole_dictionary().is_none(),
             "expected non-WholeDictionary FRSE block for unique mixed strings"
         );
 
@@ -1443,9 +1477,9 @@ mod tests {
             .map(|i| format!("https://cdn.example.org/assets/v2/item-{i:06}-payload.json"))
             .collect();
         let rows: Vec<&[u8]> = rows_owned.iter().map(String::as_bytes).collect();
-        let (page, block) = encode_frse_page(&rows);
+        let (page, buf) = encode_frse_page(&rows);
         assert!(
-            block.as_whole_dictionary().is_none(),
+            buf.as_page().whole_dictionary().is_none(),
             "expected Framed FRSE block for unique URLs"
         );
 

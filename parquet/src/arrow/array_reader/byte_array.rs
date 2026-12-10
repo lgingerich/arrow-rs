@@ -608,11 +608,30 @@ pub(super) fn validate_utf8_offsets(bytes: &[u8], offsets: &[u32]) -> Result<()>
     check_valid_utf8(bytes)
 }
 
+pub(super) fn validate_utf8_whole_dict(wd: &frse::WholeDictView<'_>) -> Result<()> {
+    if let Some(bytes) = wd.dictionary_data() {
+        let count = wd.dictionary_count();
+        for id in 0..count {
+            let s = wd.dictionary_offset(id).unwrap() as usize;
+            let e = wd.dictionary_offset(id + 1).unwrap() as usize;
+            check_utf8_value_start(&bytes[s..e])?;
+        }
+        check_valid_utf8(bytes)
+    } else {
+        let mut data = Vec::new();
+        let mut offsets = Vec::new();
+        wd.materialize_dict(&mut data, &mut offsets);
+        validate_utf8_offsets(&data, &offsets)
+    }
+}
+
 /// Decoder from [`Encoding::FRSE`] to [`OffsetBuffer`]
 pub struct ByteArrayDecoderFrse {
-    block: frse::FrseBlock,
+    page: frse::FrseBuf<Bytes>,
     validate_utf8: bool,
     dict_utf8_validated: bool,
+    dict_data: Vec<u8>,
+    dict_offsets: Vec<u32>,
     offsets_scratch: Vec<u32>,
     offset: usize,
     row_count: usize,
@@ -625,14 +644,16 @@ impl ByteArrayDecoderFrse {
         num_values: Option<usize>,
         validate_utf8: bool,
     ) -> Result<Self> {
-        let block =
-            crate::encodings::decoding::frse_decoder::open_frse_page(&data, num_levels, num_values)?;
-        let row_count = block.row_count() as usize;
+        let page =
+            crate::encodings::decoding::frse_decoder::open_frse_page(data, num_levels, num_values)?;
+        let row_count = page.as_page().row_count() as usize;
 
         Ok(Self {
-            block,
+            page,
             validate_utf8,
             dict_utf8_validated: false,
+            dict_data: Vec::new(),
+            dict_offsets: Vec::new(),
             offsets_scratch: Vec::new(),
             offset: 0,
             row_count,
@@ -655,24 +676,35 @@ impl ByteArrayDecoderFrse {
         let end = u32::try_from(self.offset + to_read)
             .map_err(|_| general_err!("Invalid FRSE page: row offset overflow"))?;
 
-        if let Some(export) = self.block.as_whole_dictionary() {
-            let dict_data = export.dictionary_data();
-            let dict_offsets = export.dictionary_offsets();
+        let page = self.page.as_page();
+        if let Some(wd) = page.whole_dictionary() {
+            let dict_data: &[u8] = if let Some(flat) = wd.dictionary_data() {
+                if self.dict_offsets.is_empty() {
+                    wd.copy_flat_dictionary_offsets(&mut self.dict_offsets);
+                }
+                flat
+            } else {
+                if self.dict_offsets.is_empty() {
+                    wd.materialize_dict(&mut self.dict_data, &mut self.dict_offsets);
+                }
+                self.dict_data.as_slice()
+            };
             if self.validate_utf8 && !self.dict_utf8_validated {
-                validate_utf8_offsets(dict_data, dict_offsets)?;
+                validate_utf8_offsets(dict_data, &self.dict_offsets)?;
                 self.dict_utf8_validated = true;
             }
 
             let row_count = self.row_count.max(1);
             let estimated_bytes = if to_read >= row_count {
-                self.block.total_raw_bytes() as usize
+                page.total_raw_bytes() as usize
             } else {
-                (self.block.total_raw_bytes() as usize / row_count).saturating_mul(to_read)
+                (page.total_raw_bytes() as usize / row_count).saturating_mul(to_read)
             };
             output.values.reserve(estimated_bytes);
             output.offsets.reserve(to_read);
 
-            if let std::ops::ControlFlow::Break(err) = export
+            let dict_offsets = self.dict_offsets.as_slice();
+            if let std::ops::ControlFlow::Break(err) = wd
                 .try_for_each_id_chunk(start..end, |ids| {
                     match output.extend_from_dictionary(ids, dict_offsets, dict_data) {
                         Ok(()) => std::ops::ControlFlow::Continue(()),
@@ -685,8 +717,7 @@ impl ByteArrayDecoderFrse {
             }
         } else {
             let initial_values_length = output.values.len();
-            self.block
-                .decode()
+            page.decode()
                 .append_range(start..end, &mut output.values, &mut self.offsets_scratch)
                 .map_err(|e| general_err!("FRSE decode error: {e}"))?;
 
@@ -1062,10 +1093,10 @@ mod tests {
         assert_eq!(decoder.read(&mut output, 1).unwrap(), 0);
     }
 
-    fn encode_frse_page(rows: &[&[u8]]) -> (Bytes, frse::FrseBlock) {
-        let block = frse::FrseCodec::default().encode(rows).unwrap();
-        let bytes = Bytes::from(block.to_bytes());
-        (bytes, block)
+    fn encode_frse_page(rows: &[&[u8]]) -> (Bytes, frse::FrseBuf<Vec<u8>>) {
+        let buf = frse::FrseCodec::default().encode(rows).unwrap();
+        let bytes = Bytes::copy_from_slice(buf.as_bytes());
+        (bytes, buf)
     }
 
     #[test]
@@ -1080,8 +1111,8 @@ mod tests {
         let rows: Vec<&[u8]> = (0..260)
             .map(|i| dict_entries[i % dict_entries.len()])
             .collect();
-        let (page, block) = encode_frse_page(&rows);
-        assert!(block.as_whole_dictionary().is_some());
+        let (page, buf) = encode_frse_page(&rows);
+        assert!(buf.as_page().whole_dictionary().is_some());
 
         let mut decoder =
             ByteArrayDecoderFrse::new(page, rows.len(), Some(rows.len()), true).unwrap();
@@ -1106,8 +1137,8 @@ mod tests {
         // Invalid UTF-8 in WholeDictionary is validated lazily on first read() when validate_utf8 = true.
         let bad_dict: [&[u8]; 3] = [b"ok", b"also_ok", b"bad_\xff\xfe_utf8"];
         let bad_rows: Vec<&[u8]> = (0..150).map(|i| bad_dict[i % bad_dict.len()]).collect();
-        let (bad_page, bad_block) = encode_frse_page(&bad_rows);
-        assert!(bad_block.as_whole_dictionary().is_some());
+        let (bad_page, bad_buf) = encode_frse_page(&bad_rows);
+        assert!(bad_buf.as_page().whole_dictionary().is_some());
 
         let mut bad_decoder =
             ByteArrayDecoderFrse::new(bad_page.clone(), bad_rows.len(), Some(bad_rows.len()), true)
@@ -1147,8 +1178,8 @@ mod tests {
             .map(|i| format!("https://example.com/path/resource-{i:05}"))
             .collect();
         let rows: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
-        let (page, block) = encode_frse_page(&rows);
-        assert!(block.as_whole_dictionary().is_none());
+        let (page, buf) = encode_frse_page(&rows);
+        assert!(buf.as_page().whole_dictionary().is_none());
 
         let mut decoder =
             ByteArrayDecoderFrse::new(page, rows.len(), Some(rows.len()), true).unwrap();

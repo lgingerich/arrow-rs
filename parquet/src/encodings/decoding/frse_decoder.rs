@@ -5,12 +5,42 @@
 //! FRSE (Framed Residual String Encoding) decoder for `BYTE_ARRAY` columns.
 
 use bytes::Bytes;
-use frse::{CodecScratch, FrseBlock, ReadOptions};
+use frse::{DecodeOptions, FrseBlock};
 
 use crate::basic::Encoding;
 use crate::data_type::{ByteArray, DataType};
 use crate::encodings::decoding::Decoder;
 use crate::errors::{ParquetError, Result};
+
+/// Opens and validates an FRSE-encoded Parquet page against its expected row count.
+pub(crate) fn open_frse_page(
+    data: &[u8],
+    num_levels: usize,
+    num_values: Option<usize>,
+) -> Result<FrseBlock> {
+    let max_rows = num_values.unwrap_or(num_levels);
+    let rows_max = u32::try_from(max_rows).unwrap_or(u32::MAX);
+    let options = DecodeOptions::new().with_rows_max(rows_max);
+    let block =
+        FrseBlock::from_bytes(data, &options).map_err(|e| general_err!("Invalid FRSE page: {e}"))?;
+    let row_count = block.row_count() as usize;
+    if let Some(expected) = num_values {
+        if row_count != expected {
+            return Err(general_err!(
+                "Invalid FRSE page: expected {} values, got {}",
+                expected,
+                row_count
+            ));
+        }
+    } else if row_count > num_levels {
+        return Err(general_err!(
+            "Invalid FRSE page: block row_count {} exceeds num_levels {}",
+            row_count,
+            num_levels
+        ));
+    }
+    Ok(block)
+}
 
 /// Decoder for [`Encoding::FRSE`] `BYTE_ARRAY` pages.
 pub struct FrseDecoder {
@@ -18,7 +48,6 @@ pub struct FrseDecoder {
     offset: usize,
     num_values: usize,
     offsets_scratch: Vec<u32>,
-    codec_scratch: CodecScratch,
 }
 
 impl Default for FrseDecoder {
@@ -35,25 +64,14 @@ impl FrseDecoder {
             offset: 0,
             num_values: 0,
             offsets_scratch: Vec::new(),
-            codec_scratch: CodecScratch::new(),
         }
     }
 }
 
 impl<T: DataType<T = ByteArray>> Decoder<T> for FrseDecoder {
     fn set_data(&mut self, data: Bytes, num_values: usize) -> Result<()> {
-        let rows_max = u32::try_from(num_values).unwrap_or(u32::MAX);
-        let options = ReadOptions::new().with_rows_max(rows_max);
-        let block = FrseBlock::from_bytes_trusted(&data, &options)
-            .map_err(|e| general_err!("Invalid FRSE page: {e}"))?;
+        let block = open_frse_page(&data, num_values, None)?;
         let row_count = block.row_count() as usize;
-        if row_count > num_values {
-            return Err(general_err!(
-                "Invalid FRSE page: block row_count {} exceeds page num_values {}",
-                row_count,
-                num_values
-            ));
-        }
         self.block = Some(block);
         self.offset = 0;
         self.num_values = row_count;
@@ -75,16 +93,9 @@ impl<T: DataType<T = ByteArray>> Decoder<T> for FrseDecoder {
         let end = u32::try_from(self.offset + to_read)
             .map_err(|_| general_err!("Invalid FRSE page: row offset overflow"))?;
 
-        let row_count = (block.row_count() as usize).max(1);
-        let estimated_bytes = if to_read >= row_count {
-            block.total_raw_bytes() as usize
-        } else {
-            (block.total_raw_bytes() as usize / row_count).saturating_mul(to_read)
-        };
-        let mut data = Vec::with_capacity(estimated_bytes);
+        let mut data = Vec::new();
         block
             .decode()
-            .with_scratch(&mut self.codec_scratch)
             .range(start..end, &mut data, &mut self.offsets_scratch)
             .map_err(|e| general_err!("FRSE decode error: {e}"))?;
 

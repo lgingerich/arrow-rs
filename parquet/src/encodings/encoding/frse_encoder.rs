@@ -5,7 +5,7 @@
 //! FRSE (Framed Residual String Encoding) encoder for `BYTE_ARRAY` columns.
 
 use bytes::Bytes;
-use frse::{ColumnEncoder, EncodeInput};
+use frse::{EncodeInput, FrseCodec};
 
 use crate::basic::Encoding;
 use crate::data_type::{ByteArray, DataType};
@@ -19,7 +19,8 @@ use crate::errors::{ParquetError, Result};
 pub struct FrseEncoder {
     values: Vec<u8>,
     offsets: Vec<i64>,
-    encoder: ColumnEncoder,
+    codec: FrseCodec,
+    last_compression_ratio: Option<f64>,
 }
 
 impl Default for FrseEncoder {
@@ -34,16 +35,49 @@ impl FrseEncoder {
         Self {
             values: Vec::new(),
             offsets: vec![0],
-            encoder: ColumnEncoder::new(),
+            codec: FrseCodec::default(),
+            last_compression_ratio: None,
         }
+    }
+
+    pub(crate) fn reserve(&mut self, additional_bytes: usize, additional_values: usize) {
+        self.values.reserve(additional_bytes);
+        self.offsets.reserve(additional_values);
+    }
+
+    pub(crate) fn push_bytes(&mut self, value: &[u8]) {
+        self.values.extend_from_slice(value);
+        self.offsets.push(self.values.len() as i64);
+    }
+
+    pub(crate) fn estimated_encoded_size(&self) -> usize {
+        let raw = self.values.len() + self.offsets.len().saturating_sub(1);
+        let ratio = self.last_compression_ratio.unwrap_or(1.0).clamp(0.15, 1.0);
+        ((raw as f64) * ratio).ceil() as usize
+    }
+
+    pub(crate) fn flush_vec(&mut self) -> Result<Vec<u8>> {
+        let raw = self.values.len() + self.offsets.len().saturating_sub(1);
+        let input = EncodeInput::offsets(&self.values, &self.offsets);
+        let block = self
+            .codec
+            .encode_with(input)
+            .map_err(|e| general_err!("FRSE encode error: {e}"))?;
+        let out = block.to_bytes();
+        if raw > 0 {
+            self.last_compression_ratio = Some((out.len() as f64) / (raw as f64));
+        }
+        self.values.clear();
+        self.offsets.clear();
+        self.offsets.push(0);
+        Ok(out)
     }
 }
 
 impl<T: DataType<T = ByteArray>> Encoder<T> for FrseEncoder {
     fn put(&mut self, values: &[ByteArray]) -> Result<()> {
         let additional: usize = values.iter().map(ByteArray::len).sum();
-        self.values.reserve(additional);
-        self.offsets.reserve(values.len());
+        self.reserve(additional, values.len());
         for value in values {
             self.values.extend_from_slice(value.data());
             let offset = i64::try_from(self.values.len())
@@ -58,26 +92,11 @@ impl<T: DataType<T = ByteArray>> Encoder<T> for FrseEncoder {
     }
 
     fn estimated_data_encoded_size(&self) -> usize {
-        let raw = self.values.len() + self.offsets.len().saturating_sub(1);
-        let ratio = self
-            .encoder
-            .last_compression_ratio()
-            .unwrap_or(1.0)
-            .clamp(0.15, 1.0);
-        ((raw as f64) * ratio).ceil() as usize
+        self.estimated_encoded_size()
     }
 
     fn flush_buffer(&mut self) -> Result<Bytes> {
-        let input = EncodeInput::offsets(&self.values, &self.offsets);
-        let block = self
-            .encoder
-            .encode_with(input, None)
-            .map_err(|e| general_err!("FRSE encode error: {e}"))?;
-        let bytes = Bytes::from(block.to_bytes());
-        self.values.clear();
-        self.offsets.clear();
-        self.offsets.push(0);
-        Ok(bytes)
+        self.flush_vec().map(Bytes::from)
     }
 
     fn estimated_memory_size(&self) -> usize {

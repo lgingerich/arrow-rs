@@ -599,25 +599,23 @@ impl ByteArrayDecoderDelta {
     }
 }
 
-/// Decoder from [`Encoding::FRSE`] to [`OffsetBuffer`]
-pub struct ByteArrayDecoderFrse {
-    state: FrseByteArrayState,
-    offset: usize,
-    row_count: usize,
+pub(super) fn validate_utf8_offsets(bytes: &[u8], offsets: &[u32]) -> Result<()> {
+    for pair in offsets.windows(2) {
+        let s = pair[0] as usize;
+        let e = pair[1] as usize;
+        check_utf8_value_start(&bytes[s..e])?;
+    }
+    check_valid_utf8(bytes)
 }
 
-enum FrseByteArrayState {
-    WholeDictionary {
-        block: frse::FrseBlock,
-        needs_utf8_validation: bool,
-    },
-    Framed {
-        block: frse::FrseBlock,
-        validate_utf8: bool,
-        data_scratch: Vec<u8>,
-        offsets_scratch: Vec<u32>,
-        codec_scratch: frse::CodecScratch,
-    },
+/// Decoder from [`Encoding::FRSE`] to [`OffsetBuffer`]
+pub struct ByteArrayDecoderFrse {
+    block: frse::FrseBlock,
+    validate_utf8: bool,
+    dict_utf8_validated: bool,
+    offsets_scratch: Vec<u32>,
+    offset: usize,
+    row_count: usize,
 }
 
 impl ByteArrayDecoderFrse {
@@ -627,45 +625,15 @@ impl ByteArrayDecoderFrse {
         num_values: Option<usize>,
         validate_utf8: bool,
     ) -> Result<Self> {
-        let max_rows = num_values.unwrap_or(num_levels);
-        let rows_max = u32::try_from(max_rows).unwrap_or(u32::MAX);
-        let options = frse::ReadOptions::new().with_rows_max(rows_max);
-        let block = frse::FrseBlock::from_bytes_trusted(&data, &options)
-            .map_err(|e| general_err!("Invalid FRSE page: {e}"))?;
+        let block =
+            crate::encodings::decoding::frse_decoder::open_frse_page(&data, num_levels, num_values)?;
         let row_count = block.row_count() as usize;
-        if let Some(expected) = num_values {
-            if row_count != expected {
-                return Err(general_err!(
-                    "Invalid FRSE page: expected {} values, got {}",
-                    expected,
-                    row_count
-                ));
-            }
-        } else if row_count > num_levels {
-            return Err(general_err!(
-                "Invalid FRSE page: block row_count {} exceeds num_levels {}",
-                row_count,
-                num_levels
-            ));
-        }
-
-        let state = if block.whole_dictionary_count().is_some() {
-            FrseByteArrayState::WholeDictionary {
-                block,
-                needs_utf8_validation: validate_utf8,
-            }
-        } else {
-            FrseByteArrayState::Framed {
-                block,
-                validate_utf8,
-                data_scratch: Vec::new(),
-                offsets_scratch: Vec::new(),
-                codec_scratch: frse::CodecScratch::new(),
-            }
-        };
 
         Ok(Self {
-            state,
+            block,
+            validate_utf8,
+            dict_utf8_validated: false,
+            offsets_scratch: Vec::new(),
             offset: 0,
             row_count,
         })
@@ -687,131 +655,56 @@ impl ByteArrayDecoderFrse {
         let end = u32::try_from(self.offset + to_read)
             .map_err(|_| general_err!("Invalid FRSE page: row offset overflow"))?;
 
-        match &mut self.state {
-            FrseByteArrayState::WholeDictionary {
-                block,
-                needs_utf8_validation,
-            } => {
-                let export = block
-                    .as_whole_dictionary()
-                    .ok_or_else(|| general_err!("FRSE block lost WholeDictionary state"))?;
-                let dict_data = export.dictionary_data();
-                let dict_offsets = export.dictionary_offsets();
-                if *needs_utf8_validation {
-                    for pair in dict_offsets.windows(2) {
-                        let s = pair[0] as usize;
-                        let e = pair[1] as usize;
-                        check_utf8_value_start(&dict_data[s..e])?;
-                    }
-                    check_valid_utf8(dict_data)?;
-                    *needs_utf8_validation = false;
-                }
-
-                let row_count = self.row_count.max(1);
-                let estimated_bytes = if to_read >= row_count {
-                    block.total_raw_bytes() as usize
-                } else {
-                    (block.total_raw_bytes() as usize / row_count).saturating_mul(to_read)
-                };
-                output.values.reserve(estimated_bytes);
-                output.offsets.reserve(to_read);
-
-                let mut id_chunk = [0u32; 1024];
-                let mut row_offset = start;
-                while row_offset < end {
-                    // Align to 64-row mini-block boundaries after the first chunk.
-                    let next_boundary = if (row_offset & 63) != 0 {
-                        (row_offset & !63).saturating_add(64)
-                    } else {
-                        row_offset.saturating_add(1024)
-                    };
-                    let chunk_end = next_boundary.min(end);
-                    let chunk_len = (chunk_end - row_offset) as usize;
-                    export
-                        .unpack_ids_range(row_offset..chunk_end, &mut id_chunk[..chunk_len])
-                        .map_err(|e| general_err!("FRSE decode error: {e}"))?;
-                    output.extend_from_dictionary(
-                        &id_chunk[..chunk_len],
-                        dict_offsets,
-                        dict_data,
-                    )?;
-                    row_offset = chunk_end;
-                }
+        if let Some(export) = self.block.as_whole_dictionary() {
+            let dict_data = export.dictionary_data();
+            let dict_offsets = export.dictionary_offsets();
+            if self.validate_utf8 && !self.dict_utf8_validated {
+                validate_utf8_offsets(dict_data, dict_offsets)?;
+                self.dict_utf8_validated = true;
             }
-            FrseByteArrayState::Framed {
-                block,
-                validate_utf8,
-                data_scratch,
-                offsets_scratch,
-                codec_scratch,
-            } => {
-                let row_count = self.row_count.max(1);
-                let estimated_bytes = if to_read >= row_count {
-                    block.total_raw_bytes() as usize
-                } else {
-                    (block.total_raw_bytes() as usize / row_count).saturating_mul(to_read)
-                };
 
-                if output.values.is_empty() {
-                    output.values.reserve(estimated_bytes);
-                    block
-                        .decode()
-                        .with_scratch(codec_scratch)
-                        .range(start..end, &mut output.values, offsets_scratch)
-                        .map_err(|e| general_err!("FRSE decode error: {e}"))?;
+            let row_count = self.row_count.max(1);
+            let estimated_bytes = if to_read >= row_count {
+                self.block.total_raw_bytes() as usize
+            } else {
+                (self.block.total_raw_bytes() as usize / row_count).saturating_mul(to_read)
+            };
+            output.values.reserve(estimated_bytes);
+            output.offsets.reserve(to_read);
 
-                    I::from_usize(output.values.len())
-                        .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
-
-                    if *validate_utf8 {
-                        for pair in offsets_scratch.windows(2) {
-                            let s = pair[0] as usize;
-                            let e = pair[1] as usize;
-                            check_utf8_value_start(&output.values[s..e])?;
-                        }
-                        check_valid_utf8(&output.values)?;
+            if let std::ops::ControlFlow::Break(err) = export
+                .try_for_each_id_chunk(start..end, |ids| {
+                    match output.extend_from_dictionary(ids, dict_offsets, dict_data) {
+                        Ok(()) => std::ops::ControlFlow::Continue(()),
+                        Err(err) => std::ops::ControlFlow::Break(err),
                     }
+                })
+                .map_err(|e| general_err!("FRSE decode error: {e}"))?
+            {
+                return Err(err);
+            }
+        } else {
+            let initial_values_length = output.values.len();
+            self.block
+                .decode()
+                .append_range(start..end, &mut output.values, &mut self.offsets_scratch)
+                .map_err(|e| general_err!("FRSE decode error: {e}"))?;
 
-                    output.offsets.reserve(to_read);
-                    for &off in &offsets_scratch[1..=to_read] {
-                        let index_offset = I::from_usize(off as usize)
-                            .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
-                        output.offsets.push(index_offset);
-                    }
-                } else {
-                    data_scratch.clear();
-                    data_scratch.reserve(estimated_bytes);
-                    block
-                        .decode()
-                        .with_scratch(codec_scratch)
-                        .range(start..end, data_scratch, offsets_scratch)
-                        .map_err(|e| general_err!("FRSE decode error: {e}"))?;
+            I::from_usize(output.values.len())
+                .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
 
-                    let initial_values_length = output.values.len();
-                    let new_values_length =
-                        initial_values_length
-                            .checked_add(data_scratch.len())
-                            .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
-                    I::from_usize(new_values_length)
-                        .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
+            if self.validate_utf8 {
+                validate_utf8_offsets(
+                    &output.values[initial_values_length..],
+                    &self.offsets_scratch,
+                )?;
+            }
 
-                    if *validate_utf8 {
-                        for pair in offsets_scratch.windows(2) {
-                            let s = pair[0] as usize;
-                            let e = pair[1] as usize;
-                            check_utf8_value_start(&data_scratch[s..e])?;
-                        }
-                        check_valid_utf8(data_scratch)?;
-                    }
-
-                    output.values.extend_from_slice(data_scratch);
-                    output.offsets.reserve(to_read);
-                    for &off in &offsets_scratch[1..=to_read] {
-                        let index_offset = I::from_usize(initial_values_length + off as usize)
-                            .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
-                        output.offsets.push(index_offset);
-                    }
-                }
+            output.offsets.reserve(to_read);
+            for &off in &self.offsets_scratch[1..=to_read] {
+                let index_offset = I::from_usize(initial_values_length + off as usize)
+                    .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
+                output.offsets.push(index_offset);
             }
         }
 

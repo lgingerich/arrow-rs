@@ -9,7 +9,7 @@ use crate::column::writer::encoder::{
 };
 use crate::column::writer::{compare_greater_byte_array_decimals, is_decimal_descr};
 use crate::data_type::{AsBytes, ByteArray, Int32Type};
-use crate::encodings::encoding::{DeltaBitPackEncoder, Encoder};
+use crate::encodings::encoding::{DeltaBitPackEncoder, Encoder, FrseEncoder};
 use crate::encodings::rle::RleEncoder;
 use crate::errors::{ParquetError, Result};
 use crate::file::properties::{
@@ -132,11 +132,7 @@ enum FallbackEncoderImpl {
         prefix_lengths: Box<DeltaBitPackEncoder<Int32Type>>,
         suffix_lengths: Box<DeltaBitPackEncoder<Int32Type>>,
     },
-    Frse {
-        values: Vec<u8>,
-        offsets: Vec<i64>,
-        encoder: Box<frse::ColumnEncoder>,
-    },
+    Frse(FrseEncoder),
 }
 
 impl FallbackEncoder {
@@ -163,11 +159,7 @@ impl FallbackEncoder {
                 prefix_lengths: Box::new(DeltaBitPackEncoder::new()),
                 suffix_lengths: Box::new(DeltaBitPackEncoder::new()),
             },
-            Encoding::FRSE => FallbackEncoderImpl::Frse {
-                values: vec![],
-                offsets: vec![0],
-                encoder: Box::new(frse::ColumnEncoder::new()),
-            },
+            Encoding::FRSE => FallbackEncoderImpl::Frse(FrseEncoder::new()),
             _ => {
                 return Err(general_err!(
                     "unsupported encoding {} for byte array",
@@ -231,22 +223,16 @@ impl FallbackEncoder {
                     self.variable_length_bytes += value.len() as i64;
                 }
             }
-            FallbackEncoderImpl::Frse {
-                values: buf,
-                offsets,
-                ..
-            } => {
+            FallbackEncoderImpl::Frse(encoder) => {
                 let additional: usize = indices
                     .iter()
                     .map(|&idx| values.value(idx).as_ref().len())
                     .sum();
-                buf.reserve(additional);
-                offsets.reserve(indices.len());
+                encoder.reserve(additional, indices.len());
                 for &idx in indices {
                     let value = values.value(idx);
                     let value = value.as_ref();
-                    buf.extend_from_slice(value);
-                    offsets.push(buf.len() as i64);
+                    encoder.push_bytes(value);
                     self.variable_length_bytes += value.len() as i64;
                 }
             }
@@ -273,18 +259,7 @@ impl FallbackEncoder {
                     + prefix_lengths.estimated_data_encoded_size()
                     + suffix_lengths.estimated_data_encoded_size()
             }
-            FallbackEncoderImpl::Frse {
-                values,
-                offsets,
-                encoder,
-            } => {
-                let raw = values.len() + offsets.len().saturating_sub(1);
-                let ratio = encoder
-                    .last_compression_ratio()
-                    .unwrap_or(1.0)
-                    .clamp(0.15, 1.0);
-                ((raw as f64) * ratio).ceil() as usize
-            }
+            FallbackEncoderImpl::Frse(encoder) => encoder.estimated_encoded_size(),
         }
     }
 
@@ -322,21 +297,7 @@ impl FallbackEncoder {
                 last_value.clear();
                 (out, Encoding::DELTA_BYTE_ARRAY)
             }
-            FallbackEncoderImpl::Frse {
-                values,
-                offsets,
-                encoder,
-            } => {
-                let input = frse::EncodeInput::offsets(values, offsets);
-                let block = encoder
-                    .encode_with(input, None)
-                    .map_err(|e| general_err!("FRSE encode error: {e}"))?;
-                let out = block.to_bytes();
-                values.clear();
-                offsets.clear();
-                offsets.push(0);
-                (out, Encoding::FRSE)
-            }
+            FallbackEncoderImpl::Frse(encoder) => (encoder.flush_vec()?, Encoding::FRSE),
         };
 
         // Capture value of variable_length_bytes and reset for next page

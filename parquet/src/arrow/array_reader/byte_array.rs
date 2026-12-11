@@ -269,6 +269,13 @@ pub enum ByteArrayDecoder {
 }
 
 impl ByteArrayDecoder {
+    pub fn from_opened_frse(page: frse::FrseBuf<Bytes>, validate_utf8: bool) -> Self {
+        Self::Frse(Box::new(ByteArrayDecoderFrse::from_opened(
+            page,
+            validate_utf8,
+        )))
+    }
+
     pub fn new(
         encoding: Encoding,
         data: Bytes,
@@ -608,36 +615,62 @@ pub(super) fn validate_utf8_offsets(bytes: &[u8], offsets: &[u32]) -> Result<()>
     check_valid_utf8(bytes)
 }
 
-pub(super) fn validate_utf8_whole_dict(wd: &frse::WholeDictView<'_>) -> Result<()> {
-    if let Some(bytes) = wd.dictionary_data() {
-        let count = wd.dictionary_count();
-        for id in 0..count {
-            let s = wd.dictionary_offset(id).unwrap() as usize;
-            let e = wd.dictionary_offset(id + 1).unwrap() as usize;
-            check_utf8_value_start(&bytes[s..e])?;
-        }
-        check_valid_utf8(bytes)
-    } else {
-        let mut data = Vec::new();
-        let mut offsets = Vec::new();
-        wd.materialize_dict(&mut data, &mut offsets);
-        validate_utf8_offsets(&data, &offsets)
+pub(super) fn validate_utf8_flat_whole_dict(
+    wd: &frse::WholeDictView<'_>,
+    bytes: &[u8],
+) -> Result<()> {
+    let count = wd.dictionary_count();
+    for id in 0..count {
+        let s = wd.dictionary_offset(id).unwrap() as usize;
+        let e = wd.dictionary_offset(id + 1).unwrap() as usize;
+        check_utf8_value_start(&bytes[s..e])?;
     }
+    check_valid_utf8(bytes)
+}
+
+enum FrseByteArrayMode {
+    WholeDict {
+        dict_cache: Option<FrseByteArrayDictCache>,
+    },
+    Framed {
+        offsets_scratch: Vec<u32>,
+    },
+}
+
+struct FrseByteArrayDictCache {
+    /// Populated only for compact dictionaries; `None` for `Flat` (borrowed from `page`).
+    owned_data: Option<Vec<u8>>,
+    offsets: Vec<u32>,
 }
 
 /// Decoder from [`Encoding::FRSE`] to [`OffsetBuffer`]
 pub struct ByteArrayDecoderFrse {
     page: frse::FrseBuf<Bytes>,
     validate_utf8: bool,
-    dict_utf8_validated: bool,
-    dict_data: Vec<u8>,
-    dict_offsets: Vec<u32>,
-    offsets_scratch: Vec<u32>,
+    mode: FrseByteArrayMode,
     offset: usize,
     row_count: usize,
 }
 
 impl ByteArrayDecoderFrse {
+    pub(super) fn from_opened(page: frse::FrseBuf<Bytes>, validate_utf8: bool) -> Self {
+        let row_count = page.as_page().row_count() as usize;
+        let mode = if page.as_page().whole_dictionary().is_some() {
+            FrseByteArrayMode::WholeDict { dict_cache: None }
+        } else {
+            FrseByteArrayMode::Framed {
+                offsets_scratch: Vec::new(),
+            }
+        };
+        Self {
+            page,
+            validate_utf8,
+            mode,
+            offset: 0,
+            row_count,
+        }
+    }
+
     fn new(
         data: Bytes,
         num_levels: usize,
@@ -646,18 +679,7 @@ impl ByteArrayDecoderFrse {
     ) -> Result<Self> {
         let page =
             crate::encodings::decoding::frse_decoder::open_frse_page(data, num_levels, num_values)?;
-        let row_count = page.as_page().row_count() as usize;
-
-        Ok(Self {
-            page,
-            validate_utf8,
-            dict_utf8_validated: false,
-            dict_data: Vec::new(),
-            dict_offsets: Vec::new(),
-            offsets_scratch: Vec::new(),
-            offset: 0,
-            row_count,
-        })
+        Ok(Self::from_opened(page, validate_utf8))
     }
 
     fn read<I: OffsetSizeTrait>(
@@ -677,65 +699,83 @@ impl ByteArrayDecoderFrse {
             .map_err(|_| general_err!("Invalid FRSE page: row offset overflow"))?;
 
         let page = self.page.as_page();
-        if let Some(wd) = page.whole_dictionary() {
-            let dict_data: &[u8] = if let Some(flat) = wd.dictionary_data() {
-                if self.dict_offsets.is_empty() {
-                    wd.copy_flat_dictionary_offsets(&mut self.dict_offsets);
-                }
-                flat
-            } else {
-                if self.dict_offsets.is_empty() {
-                    wd.materialize_dict(&mut self.dict_data, &mut self.dict_offsets);
-                }
-                self.dict_data.as_slice()
-            };
-            if self.validate_utf8 && !self.dict_utf8_validated {
-                validate_utf8_offsets(dict_data, &self.dict_offsets)?;
-                self.dict_utf8_validated = true;
-            }
-
-            let row_count = self.row_count.max(1);
-            let estimated_bytes = if to_read >= row_count {
-                page.total_raw_bytes() as usize
-            } else {
-                (page.total_raw_bytes() as usize / row_count).saturating_mul(to_read)
-            };
-            output.values.reserve(estimated_bytes);
-            output.offsets.reserve(to_read);
-
-            let dict_offsets = self.dict_offsets.as_slice();
-            if let std::ops::ControlFlow::Break(err) = wd
-                .try_for_each_id_chunk(start..end, |ids| {
-                    match output.extend_from_dictionary(ids, dict_offsets, dict_data) {
-                        Ok(()) => std::ops::ControlFlow::Continue(()),
-                        Err(err) => std::ops::ControlFlow::Break(err),
+        match &mut self.mode {
+            FrseByteArrayMode::WholeDict { dict_cache } => {
+                let wd = page.whole_dictionary().expect("WholeDict mode");
+                let cache = match dict_cache {
+                    Some(c) => c,
+                    None => {
+                        let (owned_data, offsets) = if let Some(flat) = wd.dictionary_data() {
+                            let mut offsets = Vec::new();
+                            wd.copy_flat_dictionary_offsets(&mut offsets);
+                            if self.validate_utf8 {
+                                validate_utf8_offsets(flat, &offsets)?;
+                            }
+                            (None, offsets)
+                        } else {
+                            let mut data = Vec::new();
+                            let mut offsets = Vec::new();
+                            wd.materialize_dict(&mut data, &mut offsets);
+                            if self.validate_utf8 {
+                                validate_utf8_offsets(&data, &offsets)?;
+                            }
+                            (Some(data), offsets)
+                        };
+                        dict_cache.insert(FrseByteArrayDictCache {
+                            owned_data,
+                            offsets,
+                        })
                     }
-                })
-                .map_err(|e| general_err!("FRSE decode error: {e}"))?
-            {
-                return Err(err);
+                };
+                let dict_data: &[u8] = match &cache.owned_data {
+                    Some(owned) => owned.as_slice(),
+                    None => wd.dictionary_data().expect("Flat dictionary data"),
+                };
+
+                let row_count = self.row_count.max(1);
+                let estimated_bytes = if to_read >= row_count {
+                    page.total_raw_bytes() as usize
+                } else {
+                    (page.total_raw_bytes() as usize / row_count).saturating_mul(to_read)
+                };
+                output.values.reserve(estimated_bytes);
+                output.offsets.reserve(to_read);
+
+                let dict_offsets = cache.offsets.as_slice();
+                if let std::ops::ControlFlow::Break(err) = wd
+                    .try_for_each_id_chunk(start..end, |ids| {
+                        match output.extend_from_dictionary(ids, dict_offsets, dict_data) {
+                            Ok(()) => std::ops::ControlFlow::Continue(()),
+                            Err(err) => std::ops::ControlFlow::Break(err),
+                        }
+                    })
+                    .map_err(|e| general_err!("FRSE decode error: {e}"))?
+                {
+                    return Err(err);
+                }
             }
-        } else {
-            let initial_values_length = output.values.len();
-            page.decode()
-                .append_range(start..end, &mut output.values, &mut self.offsets_scratch)
-                .map_err(|e| general_err!("FRSE decode error: {e}"))?;
+            FrseByteArrayMode::Framed { offsets_scratch } => {
+                let initial_values_length = output.values.len();
+                page.decode()
+                    .append_range(start..end, &mut output.values, offsets_scratch)
+                    .map_err(|e| general_err!("FRSE decode error: {e}"))?;
 
-            I::from_usize(output.values.len())
-                .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
-
-            if self.validate_utf8 {
-                validate_utf8_offsets(
-                    &output.values[initial_values_length..],
-                    &self.offsets_scratch,
-                )?;
-            }
-
-            output.offsets.reserve(to_read);
-            for &off in &self.offsets_scratch[1..=to_read] {
-                let index_offset = I::from_usize(initial_values_length + off as usize)
+                I::from_usize(output.values.len())
                     .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
-                output.offsets.push(index_offset);
+
+                if self.validate_utf8 {
+                    validate_utf8_offsets(
+                        &output.values[initial_values_length..],
+                        offsets_scratch,
+                    )?;
+                }
+
+                output.offsets.reserve(to_read);
+                for &off in &offsets_scratch[1..=to_read] {
+                    let index_offset = I::from_usize(initial_values_length + off as usize)
+                        .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
+                    output.offsets.push(index_offset);
+                }
             }
         }
 

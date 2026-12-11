@@ -316,6 +316,12 @@ enum MaybeDictionaryDecoder {
     },
     Fallback(ByteArrayDecoder),
     Fixed(FixedByteArrayDecoder),
+    FrseDict {
+        page: frse::FrseBuf<Bytes>,
+        dict: Option<ArrayRef>,
+        offset: usize,
+        row_count: usize,
+    },
 }
 
 /// A [`ColumnValueDecoder`] for dictionary encoded byte arrays
@@ -438,6 +444,29 @@ where
                 decoder.set_data(encoding, data, num_levels, num_values)?;
                 MaybeDictionaryDecoder::Fixed(decoder)
             }
+            Encoding::FRSE if self.flba_column_descr.is_none() => {
+                let page = crate::encodings::decoding::frse_decoder::open_frse_page(
+                    data, num_levels, num_values,
+                )?;
+                let use_frse_dict = page
+                    .as_page()
+                    .whole_dictionary()
+                    .is_some_and(|wd| K::from_usize(wd.dictionary_count() as usize).is_some());
+                if use_frse_dict {
+                    let row_count = page.as_page().row_count() as usize;
+                    MaybeDictionaryDecoder::FrseDict {
+                        page,
+                        dict: None,
+                        offset: 0,
+                        row_count,
+                    }
+                } else {
+                    MaybeDictionaryDecoder::Fallback(ByteArrayDecoder::from_opened_frse(
+                        page,
+                        self.validate_utf8,
+                    ))
+                }
+            }
             _ => MaybeDictionaryDecoder::Fallback(ByteArrayDecoder::new(
                 encoding,
                 data,
@@ -458,6 +487,124 @@ where
             }
             MaybeDictionaryDecoder::Fixed(decoder) => {
                 decoder.read_offsets(out.spill_values()?, num_values)
+            }
+            MaybeDictionaryDecoder::FrseDict {
+                page,
+                dict,
+                offset,
+                row_count,
+            } => {
+                let remaining = row_count.saturating_sub(*offset);
+                let to_read = num_values.min(remaining);
+                if to_read == 0 {
+                    return Ok(0);
+                }
+                let wd = page
+                    .as_page()
+                    .whole_dictionary()
+                    .ok_or_else(|| general_err!("FRSE page is not WholeDictionary"))?;
+                if wd.dictionary_count() == 0 {
+                    return Ok(0);
+                }
+
+                let dict_arr = match dict.as_ref() {
+                    Some(d) => d,
+                    None => {
+                        let (owned_data, dict_offsets) = if let Some(flat) = wd.dictionary_data() {
+                            let mut offsets = Vec::new();
+                            wd.copy_flat_dictionary_offsets(&mut offsets);
+                            if self.validate_utf8 {
+                                super::byte_array::validate_utf8_offsets(flat, &offsets)?;
+                            }
+                            (None, offsets)
+                        } else {
+                            let mut data = Vec::new();
+                            let mut offsets = Vec::new();
+                            wd.materialize_dict(&mut data, &mut offsets);
+                            if self.validate_utf8 {
+                                super::byte_array::validate_utf8_offsets(&data, &offsets)?;
+                            }
+                            (Some(data), offsets)
+                        };
+                        let dict_bytes: &[u8] = match &owned_data {
+                            Some(d) => d.as_slice(),
+                            None => wd.dictionary_data().expect("Flat dictionary data"),
+                        };
+                        let mut buf = OffsetBuffer::<V>::with_capacity(wd.dictionary_count() as usize);
+                        buf.values.extend_from_slice(dict_bytes);
+                        for &off in &dict_offsets[1..] {
+                            let idx = V::from_usize(off as usize)
+                                .ok_or_else(|| general_err!("dictionary offset overflow"))?;
+                            buf.offsets.push(idx);
+                        }
+                        dict.insert(buf.into_array(None, self.value_type.clone()))
+                    }
+                };
+
+                let start = u32::try_from(*offset)
+                    .map_err(|_| general_err!("Invalid FRSE page: row offset overflow"))?;
+                let end = u32::try_from(*offset + to_read)
+                    .map_err(|_| general_err!("Invalid FRSE page: row offset overflow"))?;
+
+                match out.as_keys_with_bit_width(dict_arr, None) {
+                    Some(keys) => {
+                        keys.reserve(to_read);
+                        let res = wd
+                            .try_for_each_id_chunk(start..end, |ids| {
+                                for &id in ids {
+                                    match K::from_usize(id as usize) {
+                                        Some(k) => keys.push(k),
+                                        None => {
+                                            return std::ops::ControlFlow::Break(general_err!(
+                                                "FRSE dictionary key {id} overflows key type"
+                                            ));
+                                        }
+                                    }
+                                }
+                                std::ops::ControlFlow::Continue(())
+                            })
+                            .map_err(|e| general_err!("FRSE decode error: {e}"))?;
+                        if let std::ops::ControlFlow::Break(err) = res {
+                            return Err(err);
+                        }
+                    }
+                    None => {
+                        let values = out.spill_values()?;
+                        let data = dict_arr.to_data();
+                        let dict_buffers = data.buffers();
+                        let dict_offsets = dict_buffers[0].typed_data::<V>();
+                        let dict_values = dict_buffers[1].as_slice();
+                        let mut key_chunk = Vec::with_capacity(1024);
+                        let res = wd
+                            .try_for_each_id_chunk(start..end, |ids| {
+                                key_chunk.clear();
+                                for &id in ids {
+                                    match K::from_usize(id as usize) {
+                                        Some(k) => key_chunk.push(k),
+                                        None => {
+                                            return std::ops::ControlFlow::Break(general_err!(
+                                                "FRSE dictionary key {id} overflows key type"
+                                            ));
+                                        }
+                                    }
+                                }
+                                if let Err(err) = values.extend_from_dictionary(
+                                    &key_chunk,
+                                    dict_offsets,
+                                    dict_values,
+                                ) {
+                                    return std::ops::ControlFlow::Break(err);
+                                }
+                                std::ops::ControlFlow::Continue(())
+                            })
+                            .map_err(|e| general_err!("FRSE decode error: {e}"))?;
+                        if let std::ops::ControlFlow::Break(err) = res {
+                            return Err(err);
+                        }
+                    }
+                }
+                *offset += to_read;
+                Ok(to_read)
             }
             MaybeDictionaryDecoder::Dict {
                 decoder,
@@ -517,6 +664,13 @@ where
         match self.decoder.as_mut().expect("decoder set") {
             MaybeDictionaryDecoder::Fallback(decoder) => decoder.skip::<V>(num_values, None),
             MaybeDictionaryDecoder::Fixed(decoder) => decoder.skip_values(num_values),
+            MaybeDictionaryDecoder::FrseDict {
+                offset, row_count, ..
+            } => {
+                let skipped = num_values.min(row_count.saturating_sub(*offset));
+                *offset += skipped;
+                Ok(skipped)
+            }
             MaybeDictionaryDecoder::Dict {
                 decoder,
                 max_remaining_values,

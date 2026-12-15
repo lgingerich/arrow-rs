@@ -5,7 +5,7 @@
 //! FRSE (Framed Residual String Encoding) encoder for `BYTE_ARRAY` columns.
 
 use bytes::Bytes;
-use frse::{EncodeInput, FrseCodec};
+use frse::{EncodeInput, FrseEncoder as FrsePageEncoder};
 
 use crate::basic::Encoding;
 use crate::data_type::{ByteArray, DataType};
@@ -19,7 +19,7 @@ use crate::errors::{ParquetError, Result};
 pub struct FrseEncoder {
     values: Vec<u8>,
     offsets: Vec<i64>,
-    codec: FrseCodec,
+    encoder: FrsePageEncoder,
     last_compression_ratio: Option<f64>,
 }
 
@@ -35,7 +35,7 @@ impl FrseEncoder {
         Self {
             values: Vec::new(),
             offsets: vec![0],
-            codec: FrseCodec::default(),
+            encoder: FrsePageEncoder::new(),
             last_compression_ratio: None,
         }
     }
@@ -60,8 +60,8 @@ impl FrseEncoder {
         let raw = self.values.len() + self.offsets.len().saturating_sub(1);
         let input = EncodeInput::offsets(&self.values, &self.offsets);
         let buf = self
-            .codec
-            .encode_with(input)
+            .encoder
+            .encode(input)
             .map_err(|e| general_err!("FRSE encode error: {e}"))?;
         let out = buf.into_inner();
         if raw > 0 {

@@ -446,6 +446,10 @@ enum Encoding {
   ///
   /// Adaptive, queryable string-column compression for BYTE_ARRAY.
   FRSE = 11;
+  /// Fast Static Symbol Table (FSST) encoding for BYTE_ARRAY.
+  FSST = 12;
+  /// OnPair 16-bit dictionary string encoding for BYTE_ARRAY.
+  ONPAIR = 13;
 }
 );
 
@@ -468,6 +472,8 @@ impl FromStr for Encoding {
             "BYTE_STREAM_SPLIT" | "byte_stream_split" => Ok(Encoding::BYTE_STREAM_SPLIT),
             "ALP" | "alp" => Ok(Encoding::ALP),
             "FRSE" | "frse" => Ok(Encoding::FRSE),
+            "FSST" | "fsst" => Ok(Encoding::FSST),
+            "ONPAIR" | "onpair" => Ok(Encoding::ONPAIR),
             _ => Err(general_err!("unknown encoding: {}", s)),
         }
     }
@@ -609,6 +615,8 @@ fn i32_to_encoding(val: i32) -> Encoding {
         9 => Encoding::BYTE_STREAM_SPLIT,
         10 => Encoding::ALP,
         11 => Encoding::FRSE,
+        12 => Encoding::FSST,
+        13 => Encoding::ONPAIR,
         _ => panic!("Impossible encoding {val}"),
     }
 }

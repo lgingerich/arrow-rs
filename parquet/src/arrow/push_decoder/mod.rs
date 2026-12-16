@@ -315,9 +315,7 @@ impl ParquetPushDecoderBuilder {
         } = self;
 
         // Evaluate eligible same-projection predicates as one predicate.
-        let filter = filter.map(|filter| {
-            filter.fuse_same_projection(parquet_metadata.file_metadata().schema_descr())
-        });
+        let filter = filter.map(|filter| filter.fuse_same_projection_for_metadata(&parquet_metadata));
 
         let has_predicates = filter
             .as_ref()

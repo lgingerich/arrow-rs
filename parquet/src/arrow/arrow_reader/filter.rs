@@ -11,6 +11,53 @@ use arrow_schema::ArrowError;
 use arrow_select::filter::{SlicesIterator, filter_record_batch, prep_null_mask_filter};
 use std::fmt::{Debug, Formatter};
 
+/// A single-column string/binary predicate that can be evaluated directly on compressed
+/// [`Encoding::FRSE`](crate::basic::Encoding::FRSE) pages without materializing Arrow arrays.
+#[derive(Debug, Clone)]
+pub enum CompressedStringPredicate {
+    /// Exact equality (`col = value`).
+    Eq(Vec<u8>),
+    /// Inequality (`col != value`).
+    Ne(Vec<u8>),
+    /// Strictly less than (`col < bound`).
+    Lt(Vec<u8>),
+    /// Less than or equal (`col <= bound`).
+    Le(Vec<u8>),
+    /// Strictly greater than (`col > bound`).
+    Gt(Vec<u8>),
+    /// Greater than or equal (`col >= bound`).
+    Ge(Vec<u8>),
+    /// Set membership (`col [NOT] IN (values...)`).
+    In {
+        /// Candidate byte values.
+        values: Vec<Vec<u8>>,
+        /// When `true`, evaluates `NOT IN` (still returning `false` for SQL `NULL`).
+        negated: bool,
+    },
+    /// SQL `LIKE` / `ILIKE` (`col [NOT] [I]LIKE pattern`).
+    Like {
+        /// SQL LIKE pattern (`%` and `_` wildcards).
+        pattern: Vec<u8>,
+        /// When `true`, evaluates ASCII case-insensitive `ILIKE` (falls back on non-ASCII).
+        case_insensitive: bool,
+        /// When `true`, evaluates `NOT LIKE` / `NOT ILIKE` (still returning `false` for SQL `NULL`).
+        negated: bool,
+    },
+    /// Substring containment (`CONTAINS(col, needle)` / `STRPOS(col, needle) > 0`).
+    Contains {
+        /// Substring needle.
+        needle: Vec<u8>,
+        /// When `true`, evaluates ASCII case-insensitive contains (falls back on non-ASCII).
+        case_insensitive: bool,
+        /// When `true`, negates the match (still returning `false` for SQL `NULL`).
+        negated: bool,
+    },
+    /// SQL `IS NULL`.
+    IsNull,
+    /// SQL `IS NOT NULL`.
+    IsNotNull,
+}
+
 /// A predicate operating on [`RecordBatch`]
 ///
 /// See also:
@@ -35,6 +82,12 @@ pub trait ArrowPredicate: Send + 'static {
     /// * `true`:the row should be returned
     /// * `false` or `null`: the row should not be returned
     fn evaluate(&mut self, batch: RecordBatch) -> Result<BooleanArray, ArrowError>;
+
+    /// Optional compressed-domain string predicate for direct evaluation on
+    /// [`Encoding::FRSE`](crate::basic::Encoding::FRSE) pages without Arrow materialization.
+    fn compressed_string_predicate(&self) -> Option<&CompressedStringPredicate> {
+        None
+    }
 }
 
 /// An [`ArrowPredicate`] created from an [`FnMut`] and a [`ProjectionMask`]
@@ -171,6 +224,8 @@ where
 pub struct RowFilter {
     /// A list of [`ArrowPredicate`]
     pub(crate) predicates: Vec<Box<dyn ArrowPredicate>>,
+    /// Whether compressed-domain FRSE predicate pushdown is enabled (default `true`).
+    pub(crate) encoded_pushdown: bool,
 }
 
 impl Debug for RowFilter {
@@ -182,7 +237,21 @@ impl Debug for RowFilter {
 impl RowFilter {
     /// Create a new [`RowFilter`] from an array of [`ArrowPredicate`]
     pub fn new(predicates: Vec<Box<dyn ArrowPredicate>>) -> Self {
-        Self { predicates }
+        Self {
+            predicates,
+            encoded_pushdown: true,
+        }
+    }
+
+    /// Enable or disable compressed-domain predicate pushdown on encoded pages (default `true`).
+    pub fn with_encoded_pushdown(mut self, enabled: bool) -> Self {
+        self.encoded_pushdown = enabled;
+        self
+    }
+
+    /// Returns whether compressed-domain predicate pushdown is enabled.
+    pub fn encoded_pushdown(&self) -> bool {
+        self.encoded_pushdown
     }
     /// Returns the inner predicates
     pub fn predicates(&self) -> &Vec<Box<dyn ArrowPredicate>> {
@@ -195,11 +264,35 @@ impl RowFilter {
 
     /// Fuse consecutive predicates on the same single top-level, non-repeated leaf.
     /// This avoids repeated decoding or predicate-cache replay of that column.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn fuse_same_projection(self, parquet_schema: &SchemaDescriptor) -> Self {
+        self.fuse_same_projection_with_metadata(parquet_schema, None)
+    }
+
+    /// Like [`Self::fuse_same_projection`], but inspects `parquet_metadata` so compressed-domain
+    /// predicates only opt out of fusion when the target leaf column actually uses
+    /// `FRSE | FSST | ONPAIR` in at least one row group. Standard Parquet columns (`PLAIN`,
+    /// `RLE_DICTIONARY`, etc.) retain full `FusedPredicate` fusion.
+    pub(crate) fn fuse_same_projection_for_metadata(
+        self,
+        parquet_metadata: &crate::file::metadata::ParquetMetaData,
+    ) -> Self {
+        self.fuse_same_projection_with_metadata(
+            parquet_metadata.file_metadata().schema_descr(),
+            Some(parquet_metadata),
+        )
+    }
+
+    fn fuse_same_projection_with_metadata(
+        self,
+        parquet_schema: &SchemaDescriptor,
+        parquet_metadata: Option<&crate::file::metadata::ParquetMetaData>,
+    ) -> Self {
         let mut predicates: Vec<Box<dyn ArrowPredicate>> =
             Vec::with_capacity(self.predicates.len());
         let mut group: Vec<Box<dyn ArrowPredicate>> = Vec::new();
-        let mut flush_group = |group: &mut Vec<Box<dyn ArrowPredicate>>| {
+        let flush_group = |predicates: &mut Vec<Box<dyn ArrowPredicate>>,
+                           group: &mut Vec<Box<dyn ArrowPredicate>>| {
             if group.len() > 1 && can_fuse_projection(group[0].projection(), parquet_schema) {
                 let group = std::mem::take(group);
                 predicates.push(Box::new(FusedPredicate::new(group)));
@@ -208,19 +301,57 @@ impl RowFilter {
             }
         };
 
+        let encoded_pushdown = self.encoded_pushdown;
         for predicate in self.predicates {
+            let skip_for_encoded_pushdown = encoded_pushdown
+                && predicate.compressed_string_predicate().is_some()
+                && parquet_metadata.is_none_or(|meta| {
+                    projection_uses_compressed_string_encoding(
+                        predicate.projection(),
+                        parquet_schema,
+                        meta,
+                    )
+                });
+            if skip_for_encoded_pushdown {
+                flush_group(&mut predicates, &mut group);
+                predicates.push(predicate);
+                continue;
+            }
             if group
                 .last()
                 .is_some_and(|last| last.projection() != predicate.projection())
             {
-                flush_group(&mut group);
+                flush_group(&mut predicates, &mut group);
             }
             group.push(predicate);
         }
-        flush_group(&mut group);
+        flush_group(&mut predicates, &mut group);
 
-        Self { predicates }
+        Self {
+            predicates,
+            encoded_pushdown,
+        }
     }
+}
+
+fn projection_uses_compressed_string_encoding(
+    projection: &ProjectionMask,
+    parquet_schema: &SchemaDescriptor,
+    parquet_metadata: &crate::file::metadata::ParquetMetaData,
+) -> bool {
+    use crate::basic::Encoding;
+    let mut leaves = (0..parquet_schema.num_columns()).filter(|idx| projection.leaf_included(*idx));
+    let Some(leaf_idx) = leaves.next() else {
+        return false;
+    };
+    if leaves.next().is_some() {
+        return false;
+    }
+    parquet_metadata.row_groups().iter().any(|rg| {
+        rg.column(leaf_idx)
+            .encodings()
+            .any(|enc| matches!(enc, Encoding::FRSE | Encoding::FSST | Encoding::ONPAIR))
+    })
 }
 
 /// Restrict fusion to one top-level, non-repeated leaf to limit compaction costs.

@@ -2024,7 +2024,10 @@ fn resolve_dictionary_enabled(
     default: &ColumnProperties,
 ) -> bool {
     column_or_default(column, default, ColumnProperties::dictionary_enabled).unwrap_or_else(|| {
-        if resolve_encoding(column, default) == Some(Encoding::FRSE) {
+        if matches!(
+            resolve_encoding(column, default),
+            Some(Encoding::FRSE | Encoding::FSST | Encoding::ONPAIR)
+        ) {
             false
         } else {
             DEFAULT_DICTIONARY_ENABLED

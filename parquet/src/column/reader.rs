@@ -709,7 +709,7 @@ fn check_partial_record_fits(records_read: usize, remaining_records: usize) -> R
     Ok(())
 }
 
-fn parse_v1_level(
+pub(crate) fn parse_v1_level(
     max_level: i16,
     num_buffered_values: u32,
     encoding: Encoding,

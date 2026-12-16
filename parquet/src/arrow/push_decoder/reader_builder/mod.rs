@@ -554,44 +554,73 @@ impl RowGroupReaderBuilder {
                     &mut self.buffers,
                 )?;
 
-                let cache_options = filter_info.cache_builder().producer();
-
-                let array_reader = ArrayReaderBuilder::new(&row_group, &self.metrics)
-                    .with_batch_size(self.batch_size)
-                    .with_cache_options(Some(&cache_options))
-                    .with_parquet_metadata(&self.metadata)
-                    .build_array_reader(self.fields.as_deref(), predicate.projection())?;
-
-                // Auto resolution and loaded ranges are projection-specific, so restore the
-                // configured policy before preparing each predicate.
-                plan_builder = plan_builder.with_row_selection_policy(self.row_selection_policy);
-
-                // Prepare selection execution for pages pruned during fetch.
-                plan_builder = prepare_selection_for_page_skipping(
-                    plan_builder,
-                    predicate.projection(),
-                    self.row_group_offset_index(row_group_idx),
-                    self.metadata.file_metadata().schema_descr().num_columns(),
-                    row_count,
-                );
-
-                // When this is the final predicate in the chain and an output
-                // limit is set, tell the filter evaluation to stop once enough
-                // matching rows have been accumulated.
                 let predicate_limit = filter_info
                     .is_last()
                     .then(|| budget.selected_row_limit())
                     .flatten();
 
-                // Evaluate the filter via `with_predicate_options`, opting into
-                // early termination when this is the final predicate and an
-                // output limit was set.
-                let mut predicate_options =
-                    PredicateOptions::new(array_reader, filter_info.current_mut());
-                if let Some(limit) = predicate_limit {
-                    predicate_options = predicate_options.with_limit(limit, row_count);
+                // Compressed-domain FRSE fast path: evaluate string predicates directly on
+                // FRSE pages via `FrsePage::prune()` + `FrsePage::filter()` without materializing
+                // Arrow arrays. Falls back cleanly on non-FRSE pages or Unicode ILIKE.
+                let frse_filter_result = if filter_info.encoded_pushdown()
+                    && let Some(compressed_pred) =
+                        filter_info.current().compressed_string_predicate()
+                {
+                    let projection = filter_info.current().projection();
+                    crate::arrow::arrow_reader::frse_filter::try_evaluate_frse_predicate(
+                        &row_group,
+                        &self.metadata,
+                        row_group_idx,
+                        row_count,
+                        projection,
+                        compressed_pred,
+                        plan_builder.selection(),
+                        predicate_limit,
+                    )?
+                } else {
+                    None
+                };
+
+                if let Some(filter_bools) = frse_filter_result {
+                    plan_builder = plan_builder
+                        .with_row_selection_policy(self.row_selection_policy)
+                        .apply_predicate_filter(filter_bools);
+                } else {
+                    let cache_options = filter_info.cache_builder().producer();
+
+                    let array_reader = ArrayReaderBuilder::new(&row_group, &self.metrics)
+                        .with_batch_size(self.batch_size)
+                        .with_cache_options(Some(&cache_options))
+                        .with_parquet_metadata(&self.metadata)
+                        .build_array_reader(
+                            self.fields.as_deref(),
+                            filter_info.current().projection(),
+                        )?;
+
+                    // Auto resolution and loaded ranges are projection-specific, so restore the
+                    // configured policy before preparing each predicate.
+                    plan_builder =
+                        plan_builder.with_row_selection_policy(self.row_selection_policy);
+
+                    // Prepare selection execution for pages pruned during fetch.
+                    plan_builder = prepare_selection_for_page_skipping(
+                        plan_builder,
+                        filter_info.current().projection(),
+                        self.row_group_offset_index(row_group_idx),
+                        self.metadata.file_metadata().schema_descr().num_columns(),
+                        row_count,
+                    );
+
+                    // Evaluate the filter via `with_predicate_options`, opting into
+                    // early termination when this is the final predicate and an
+                    // output limit was set.
+                    let mut predicate_options =
+                        PredicateOptions::new(array_reader, filter_info.current_mut());
+                    if let Some(limit) = predicate_limit {
+                        predicate_options = predicate_options.with_limit(limit, row_count);
+                    }
+                    plan_builder = plan_builder.with_predicate_options(predicate_options)?;
                 }
-                plan_builder = plan_builder.with_predicate_options(predicate_options)?;
 
                 let row_group_info = RowGroupInfo {
                     row_group_idx,

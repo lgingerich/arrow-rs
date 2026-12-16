@@ -201,7 +201,7 @@ fn check_encoding(column: &ColumnDescriptor, encoding: Encoding) -> Result<(), S
         Encoding::DELTA_BYTE_ARRAY => &[BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY],
         Encoding::BYTE_STREAM_SPLIT => &[INT32, INT64, FLOAT, DOUBLE, FIXED_LEN_BYTE_ARRAY],
         Encoding::ALP => &[FLOAT, DOUBLE],
-        Encoding::FRSE => &[BYTE_ARRAY],
+        Encoding::FRSE | Encoding::FSST | Encoding::ONPAIR => &[BYTE_ARRAY],
         _ => return Ok(()),
     };
     if supported.contains(&column.physical_type()) {

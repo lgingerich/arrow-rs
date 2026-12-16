@@ -9,7 +9,9 @@ use crate::column::writer::encoder::{
 };
 use crate::column::writer::{compare_greater_byte_array_decimals, is_decimal_descr};
 use crate::data_type::{AsBytes, ByteArray, Int32Type};
-use crate::encodings::encoding::{DeltaBitPackEncoder, Encoder, FrseEncoder};
+use crate::encodings::encoding::{
+    DeltaBitPackEncoder, Encoder, FrseEncoder, FsstEncoder, OnPairEncoder,
+};
 use crate::encodings::rle::RleEncoder;
 use crate::errors::{ParquetError, Result};
 use crate::file::properties::{
@@ -133,6 +135,8 @@ enum FallbackEncoderImpl {
         suffix_lengths: Box<DeltaBitPackEncoder<Int32Type>>,
     },
     Frse(FrseEncoder),
+    Fsst(FsstEncoder),
+    OnPair(OnPairEncoder),
 }
 
 impl FallbackEncoder {
@@ -160,6 +164,8 @@ impl FallbackEncoder {
                 suffix_lengths: Box::new(DeltaBitPackEncoder::new()),
             },
             Encoding::FRSE => FallbackEncoderImpl::Frse(FrseEncoder::new()),
+            Encoding::FSST => FallbackEncoderImpl::Fsst(FsstEncoder::new()),
+            Encoding::ONPAIR => FallbackEncoderImpl::OnPair(OnPairEncoder::new()),
             _ => {
                 return Err(general_err!(
                     "unsupported encoding {} for byte array",
@@ -236,6 +242,32 @@ impl FallbackEncoder {
                     self.variable_length_bytes += value.len() as i64;
                 }
             }
+            FallbackEncoderImpl::Fsst(encoder) => {
+                let additional: usize = indices
+                    .iter()
+                    .map(|&idx| values.value(idx).as_ref().len())
+                    .sum();
+                encoder.reserve(additional, indices.len());
+                for &idx in indices {
+                    let value = values.value(idx);
+                    let value = value.as_ref();
+                    encoder.push_bytes(value);
+                    self.variable_length_bytes += value.len() as i64;
+                }
+            }
+            FallbackEncoderImpl::OnPair(encoder) => {
+                let additional: usize = indices
+                    .iter()
+                    .map(|&idx| values.value(idx).as_ref().len())
+                    .sum();
+                encoder.reserve(additional, indices.len());
+                for &idx in indices {
+                    let value = values.value(idx);
+                    let value = value.as_ref();
+                    encoder.push_bytes(value);
+                    self.variable_length_bytes += value.len() as i64;
+                }
+            }
         }
     }
 
@@ -260,6 +292,8 @@ impl FallbackEncoder {
                     + suffix_lengths.estimated_data_encoded_size()
             }
             FallbackEncoderImpl::Frse(encoder) => encoder.estimated_encoded_size(),
+            FallbackEncoderImpl::Fsst(encoder) => encoder.estimated_encoded_size(),
+            FallbackEncoderImpl::OnPair(encoder) => encoder.estimated_encoded_size(),
         }
     }
 
@@ -298,6 +332,8 @@ impl FallbackEncoder {
                 (out, Encoding::DELTA_BYTE_ARRAY)
             }
             FallbackEncoderImpl::Frse(encoder) => (encoder.flush_vec()?, Encoding::FRSE),
+            FallbackEncoderImpl::Fsst(encoder) => (encoder.flush_vec()?, Encoding::FSST),
+            FallbackEncoderImpl::OnPair(encoder) => (encoder.flush_vec()?, Encoding::ONPAIR),
         };
 
         // Capture value of variable_length_bytes and reset for next page

@@ -60,6 +60,8 @@ twox-hash = { version = "2.0", default-features = false, features = ["xxhash64"]
 half = { version = "2.1", default-features = false, features = ["num-traits"] }
 crc32fast = { version = "1.4.2", optional = true, default-features = false }
 frse = { git = "https://github.com/lgingerich/frse.git", branch = "main" }
+fsst-rs = "0.7.0"
+onpair = "0.4.1"
 simdutf8 = { workspace = true , optional = true }
 ring = { version = "0.17", default-features = false, features = ["std"], optional = true }
 

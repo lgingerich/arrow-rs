@@ -21,11 +21,13 @@ pub use byte_stream_split_encoder::{ByteStreamSplitEncoder, VariableWidthByteStr
 use bytes::Bytes;
 pub use dict_encoder::DictEncoder;
 pub use frse_encoder::FrseEncoder;
+pub use fsst_onpair_encoder::{FsstEncoder, OnPairEncoder};
 
 mod alp_encoder;
 mod byte_stream_split_encoder;
 mod dict_encoder;
 mod frse_encoder;
+pub(crate) mod fsst_onpair_encoder;
 
 // ----------------------------------------------------------------------
 // Encoders
@@ -172,7 +174,7 @@ pub(crate) mod private {
                     T::get_physical_type()
                 ));
             }
-            Encoding::FRSE => {
+            Encoding::FRSE | Encoding::FSST | Encoding::ONPAIR => {
                 return Err(unsupported_column_encoding(
                     encoding,
                     T::get_physical_type(),
@@ -200,6 +202,8 @@ pub(crate) mod private {
         ) -> Result<Box<dyn Encoder<T>>> {
             match encoding {
                 Encoding::FRSE => Ok(Box::new(FrseEncoder::new())),
+                Encoding::FSST => Ok(Box::new(FsstEncoder::new())),
+                Encoding::ONPAIR => Ok(Box::new(OnPairEncoder::new())),
                 _ => get_encoder_default(descr, encoding, options),
             }
         }

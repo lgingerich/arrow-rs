@@ -9,7 +9,7 @@ use arrow_array::{BooleanArray, RecordBatch, RecordBatchReader};
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use arrow_schema::{ArrowError, DataType as ArrowType, FieldRef, Schema, SchemaRef};
 use arrow_select::filter::filter_record_batch;
-pub use filter::{ArrowPredicate, ArrowPredicateFn, RowFilter};
+pub use filter::{ArrowPredicate, ArrowPredicateFn, CompressedStringPredicate, RowFilter};
 use selection::MaskCursor;
 pub use selection::{
     MaskRunIter, RowSelection, RowSelectionCursor, RowSelectionPolicy, RowSelector,
@@ -40,6 +40,7 @@ use crate::arrow::arrow_reader::metrics::ArrowReaderMetrics;
 pub use read_plan::{PredicateOptions, ReadPlan, ReadPlanBuilder};
 
 mod filter;
+pub(crate) mod frse_filter;
 pub mod metrics;
 mod read_plan;
 pub(crate) mod selection;

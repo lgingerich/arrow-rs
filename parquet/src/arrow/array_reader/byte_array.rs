@@ -266,6 +266,7 @@ pub enum ByteArrayDecoder {
     DeltaLength(ByteArrayDecoderDeltaLength),
     DeltaByteArray(ByteArrayDecoderDelta),
     Frse(Box<ByteArrayDecoderFrse>),
+    FsstOnPair(Box<ByteArrayDecoderFsstOnPair>),
 }
 
 impl ByteArrayDecoder {
@@ -305,6 +306,22 @@ impl ByteArrayDecoder {
                 num_values,
                 validate_utf8,
             )?)),
+            Encoding::FSST => {
+                ByteArrayDecoder::FsstOnPair(Box::new(ByteArrayDecoderFsstOnPair::new_fsst(
+                    data,
+                    num_levels,
+                    num_values,
+                    validate_utf8,
+                )?))
+            }
+            Encoding::ONPAIR => {
+                ByteArrayDecoder::FsstOnPair(Box::new(ByteArrayDecoderFsstOnPair::new_onpair(
+                    data,
+                    num_levels,
+                    num_values,
+                    validate_utf8,
+                )?))
+            }
             _ => {
                 return Err(general_err!(
                     "unsupported encoding for byte array: {}",
@@ -334,6 +351,7 @@ impl ByteArrayDecoder {
             ByteArrayDecoder::DeltaLength(d) => d.read(out, len),
             ByteArrayDecoder::DeltaByteArray(d) => d.read(out, len),
             ByteArrayDecoder::Frse(d) => d.read(out, len),
+            ByteArrayDecoder::FsstOnPair(d) => d.read(out, len),
         }
     }
 
@@ -354,6 +372,7 @@ impl ByteArrayDecoder {
             ByteArrayDecoder::DeltaLength(d) => d.skip(len),
             ByteArrayDecoder::DeltaByteArray(d) => d.skip(len),
             ByteArrayDecoder::Frse(d) => d.skip(len),
+            ByteArrayDecoder::FsstOnPair(d) => d.skip(len),
         }
     }
 }
@@ -779,6 +798,107 @@ impl ByteArrayDecoderFrse {
             }
         }
 
+        self.offset += to_read;
+        Ok(to_read)
+    }
+
+    fn skip(&mut self, to_skip: usize) -> Result<usize> {
+        let remaining = self.row_count.saturating_sub(self.offset);
+        let skipped = to_skip.min(remaining);
+        self.offset += skipped;
+        Ok(skipped)
+    }
+}
+
+enum FsstOrOnPairArrayPage {
+    Fsst(crate::encodings::decoding::fsst_onpair_decoder::FsstPage),
+    OnPair(crate::encodings::decoding::fsst_onpair_decoder::OnPairPage),
+}
+
+/// Decoder from [`Encoding::FSST`] or [`Encoding::ONPAIR`] to [`OffsetBuffer`].
+pub struct ByteArrayDecoderFsstOnPair {
+    page: FsstOrOnPairArrayPage,
+    validate_utf8: bool,
+    offset: usize,
+    row_count: usize,
+    data_scratch: Vec<u8>,
+    offsets_scratch: Vec<u32>,
+}
+
+impl ByteArrayDecoderFsstOnPair {
+    fn new_fsst(
+        data: Bytes,
+        num_levels: usize,
+        num_values: Option<usize>,
+        validate_utf8: bool,
+    ) -> Result<Self> {
+        let page = crate::encodings::decoding::fsst_onpair_decoder::FsstPage::open(
+            data, num_levels, num_values,
+        )?;
+        let row_count = page.num_rows;
+        Ok(Self {
+            page: FsstOrOnPairArrayPage::Fsst(page),
+            validate_utf8,
+            offset: 0,
+            row_count,
+            data_scratch: Vec::new(),
+            offsets_scratch: Vec::new(),
+        })
+    }
+
+    fn new_onpair(
+        data: Bytes,
+        num_levels: usize,
+        num_values: Option<usize>,
+        validate_utf8: bool,
+    ) -> Result<Self> {
+        let page = crate::encodings::decoding::fsst_onpair_decoder::OnPairPage::open(
+            data, num_levels, num_values,
+        )?;
+        let row_count = page.num_rows;
+        Ok(Self {
+            page: FsstOrOnPairArrayPage::OnPair(page),
+            validate_utf8,
+            offset: 0,
+            row_count,
+            data_scratch: Vec::new(),
+            offsets_scratch: Vec::new(),
+        })
+    }
+
+    fn read<I: OffsetSizeTrait>(
+        &mut self,
+        output: &mut OffsetBuffer<I>,
+        len: usize,
+    ) -> Result<usize> {
+        let remaining = self.row_count.saturating_sub(self.offset);
+        let to_read = len.min(remaining);
+        if to_read == 0 {
+            return Ok(0);
+        }
+        let start = self.offset;
+        let end = self.offset + to_read;
+        match &mut self.page {
+            FsstOrOnPairArrayPage::Fsst(p) => {
+                p.decode_range(start, end, &mut self.data_scratch, &mut self.offsets_scratch)?;
+            }
+            FsstOrOnPairArrayPage::OnPair(p) => {
+                p.decode_range(start, end, &mut self.data_scratch, &mut self.offsets_scratch)?;
+            }
+        }
+        if self.validate_utf8 {
+            validate_utf8_offsets(&self.data_scratch, &self.offsets_scratch)?;
+        }
+        let base = output.values.len();
+        output.values.extend_from_slice(&self.data_scratch);
+        I::from_usize(output.values.len())
+            .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
+        output.offsets.reserve(to_read);
+        for &off in &self.offsets_scratch[1..=to_read] {
+            let index_offset = I::from_usize(base + off as usize)
+                .ok_or_else(|| general_err!("index overflow decoding byte array"))?;
+            output.offsets.push(index_offset);
+        }
         self.offset += to_read;
         Ok(to_read)
     }

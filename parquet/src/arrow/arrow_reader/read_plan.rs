@@ -170,7 +170,7 @@ impl ReadPlanBuilder {
     /// Like [`Self::with_predicate`], but allows additional options such as a
     /// match-count limit for early termination (see
     /// [`PredicateOptions::with_limit`]).
-    pub fn with_predicate_options(mut self, options: PredicateOptions<'_>) -> Result<Self> {
+    pub fn with_predicate_options(self, options: PredicateOptions<'_>) -> Result<Self> {
         let PredicateOptions {
             array_reader,
             predicate,
@@ -241,28 +241,37 @@ impl ReadPlanBuilder {
             filters.push(BooleanArray::new(BooleanBuffer::new_unset(pad_len), None));
         }
 
+        Ok(self.apply_predicate_filters(&filters))
+    }
+
+    /// Apply a pre-evaluated single-predicate [`BooleanArray`] (e.g. from compressed-domain
+    /// page filtering) to this plan's `selection`, matching [`Self::with_predicate_options`].
+    pub(crate) fn apply_predicate_filter(self, filter: BooleanArray) -> Self {
+        self.apply_predicate_filters(&[filter])
+    }
+
+    fn apply_predicate_filters(mut self, filters: &[BooleanArray]) -> Self {
         // If the predicate selected all rows, applying it is a no-op. With no
         // prior selection this keeps selection as None, enabling coalesced page
         // fetches; with a prior selection it avoids rebuilding the same
         // selection.
-        let all_selected = filters.iter().all(|f| f.true_count() == f.len());
-        if all_selected {
-            return Ok(self);
+        if filters.iter().all(|f| f.true_count() == f.len()) {
+            return self;
         }
         let raw = match (self.selection.as_ref(), self.row_selection_policy) {
             (Some(selection), _) if selection.as_mask().is_some() => {
-                RowSelection::from_filters_mask(&filters)
+                RowSelection::from_filters_mask(filters)
             }
             (None, RowSelectionPolicy::Auto { threshold }) => {
-                RowSelection::from_filters_auto(&filters, threshold)
+                RowSelection::from_filters_auto(filters, threshold)
             }
-            _ => RowSelection::from_filters(&filters),
+            _ => RowSelection::from_filters(filters),
         };
         self.selection = match self.selection.take() {
             Some(selection) => Some(selection.and_then(&raw)),
             None => Some(raw),
         };
-        Ok(self)
+        self
     }
 
     /// Create a final `ReadPlan` the read plan for the scan

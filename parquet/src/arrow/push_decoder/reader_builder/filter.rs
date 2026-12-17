@@ -118,6 +118,11 @@ impl FilterInfo {
             .as_ref()
     }
 
+    /// Returns whether compressed-domain predicate pushdown is enabled on the underlying `RowFilter`.
+    pub(super) fn encoded_pushdown(&self) -> bool {
+        self.filter.encoded_pushdown()
+    }
+
     /// Returns `true` if the current predicate is the last one in the chain
     /// (i.e. the next call to [`Self::advance`] will return
     /// [`AdvanceResult::Done`]).

@@ -18,6 +18,7 @@ pub use crate::encodings::decoding::byte_stream_split_decoder::{
     ByteStreamSplitDecoder, VariableWidthByteStreamSplitDecoder,
 };
 pub use crate::encodings::decoding::frse_decoder::FrseDecoder;
+pub use crate::encodings::decoding::fsst_onpair_decoder::{FsstDecoder, OnPairDecoder};
 use crate::errors::{ParquetError, Result};
 use crate::schema::types::ColumnDescPtr;
 use crate::util::bit_util::{self, BitPacking, BitReader};
@@ -25,6 +26,7 @@ use crate::util::bit_util::{self, BitPacking, BitReader};
 pub(crate) mod alp_decoder;
 mod byte_stream_split_decoder;
 pub(crate) mod frse_decoder;
+pub(crate) mod fsst_onpair_decoder;
 
 pub(crate) mod private {
     use super::*;
@@ -56,7 +58,9 @@ pub(crate) mod private {
             | Encoding::DELTA_BYTE_ARRAY
             | Encoding::DELTA_LENGTH_BYTE_ARRAY
             | Encoding::ALP
-            | Encoding::FRSE => Err(general_err!(
+            | Encoding::FRSE
+            | Encoding::FSST
+            | Encoding::ONPAIR => Err(general_err!(
                 "Encoding {} is not supported for type",
                 encoding
             )),
@@ -138,6 +142,8 @@ pub(crate) mod private {
                     Ok(Box::new(DeltaLengthByteArrayDecoder::new()))
                 }
                 Encoding::FRSE => Ok(Box::new(FrseDecoder::new())),
+                Encoding::FSST => Ok(Box::new(FsstDecoder::new())),
+                Encoding::ONPAIR => Ok(Box::new(OnPairDecoder::new())),
                 _ => get_decoder_default(descr, encoding),
             }
         }

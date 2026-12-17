@@ -223,6 +223,7 @@ pub enum ByteViewArrayDecoder {
     DeltaLength(ByteViewArrayDecoderDeltaLength),
     DeltaByteArray(ByteViewArrayDecoderDelta),
     Frse(Box<ByteViewArrayDecoderFrse>),
+    FsstOnPair(Box<ByteViewArrayDecoderFsstOnPair>),
 }
 
 impl ByteViewArrayDecoder {
@@ -255,6 +256,22 @@ impl ByteViewArrayDecoder {
                 Encoding::FRSE => ByteViewArrayDecoder::Frse(Box::new(
                     ByteViewArrayDecoderFrse::new(data, num_levels, num_values, validate_utf8)?,
                 )),
+                Encoding::FSST => ByteViewArrayDecoder::FsstOnPair(Box::new(
+                    ByteViewArrayDecoderFsstOnPair::new_fsst(
+                        data,
+                        num_levels,
+                        num_values,
+                        validate_utf8,
+                    )?,
+                )),
+                Encoding::ONPAIR => ByteViewArrayDecoder::FsstOnPair(Box::new(
+                    ByteViewArrayDecoderFsstOnPair::new_onpair(
+                        data,
+                        num_levels,
+                        num_values,
+                        validate_utf8,
+                    )?,
+                )),
                 _ => {
                     return Err(general_err!(
                         "unsupported encoding for byte array: {}",
@@ -283,6 +300,7 @@ impl ByteViewArrayDecoder {
             ByteViewArrayDecoder::DeltaLength(d) => d.read(out, len),
             ByteViewArrayDecoder::DeltaByteArray(d) => d.read(out, len),
             ByteViewArrayDecoder::Frse(d) => d.read(out, len),
+            ByteViewArrayDecoder::FsstOnPair(d) => d.read(out, len),
         }
     }
 
@@ -298,6 +316,7 @@ impl ByteViewArrayDecoder {
             ByteViewArrayDecoder::DeltaLength(d) => d.skip(len),
             ByteViewArrayDecoder::DeltaByteArray(d) => d.skip(len),
             ByteViewArrayDecoder::Frse(d) => d.skip(len),
+            ByteViewArrayDecoder::FsstOnPair(d) => d.skip(len),
         }
     }
 }
@@ -777,6 +796,32 @@ impl ByteViewArrayDecoderDelta {
     }
 }
 
+/// High-bit mask covering the 12 inline value bytes (`bytes[4..16]`) of an Arrow ByteView `u128`.
+const INLINE_NON_ASCII_MASK: u128 = 0x8080_8080_8080_8080_8080_8080_0000_0000;
+
+fn validate_utf8_views(views: &[u128], data: &[u8], has_outlined: bool) -> Result<()> {
+    if !has_outlined {
+        for &view in views {
+            if (view & INLINE_NON_ASCII_MASK) != 0 {
+                let bytes = view.to_le_bytes();
+                let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+                std::str::from_utf8(&bytes[4..4 + len])
+                    .map_err(|e| general_err!("encountered non UTF-8 data: {e}"))?;
+            }
+        }
+        return Ok(());
+    }
+    std::str::from_utf8(data).map_err(|e| general_err!("encountered non UTF-8 data: {e}"))?;
+    for &view in views {
+        if (view.to_le_bytes()[4] & 0xC0) == 0x80 {
+            return Err(general_err!(
+                "encountered non UTF-8 data: value begins with a UTF-8 continuation byte"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Decoder from [`Encoding::FRSE`] to [`ViewBuffer`]
 pub struct ByteViewArrayDecoderFrse {
     page: frse::FrseBuf<Bytes>,
@@ -793,6 +838,7 @@ enum FrseByteViewMode {
     Framed {
         data_scratch: Vec<u8>,
         offsets_scratch: Vec<u32>,
+        views_scratch: Vec<u128>,
     },
 }
 
@@ -846,6 +892,7 @@ impl ByteViewArrayDecoderFrse {
             FrseByteViewMode::Framed {
                 data_scratch: Vec::new(),
                 offsets_scratch: Vec::new(),
+                views_scratch: Vec::new(),
             }
         };
 
@@ -1117,48 +1164,56 @@ impl ByteViewArrayDecoderFrse {
             FrseByteViewMode::Framed {
                 data_scratch,
                 offsets_scratch,
+                views_scratch,
             } => {
-                page.decode()
-                    .range(start..end, data_scratch, offsets_scratch)
-                    .map_err(|e| general_err!("FRSE decode error: {e}"))?;
-
-                if self.validate_utf8 {
-                    super::byte_array::validate_utf8_offsets(data_scratch, offsets_scratch)?;
-                }
-
-                output.views.reserve(to_read);
-
-                // Zero-copy transfer when a single read decodes a large contiguous buffer
-                // dominated by out-of-line (> 12B) values; otherwise coalesce only > 12B
-                // values into ViewBuffer's staging buffer to avoid sparse-read buffer explosion.
-                const DIRECT_TRANSFER_MIN_BYTES: usize = 64 * 1024;
-                let use_direct_transfer = if data_scratch.len() >= DIRECT_TRANSFER_MIN_BYTES
-                    && i32::try_from(data_scratch.len()).is_ok()
-                {
-                    let long_bytes: usize = offsets_scratch
-                        .windows(2)
-                        .map(|pair| (pair[1] - pair[0]) as usize)
-                        .filter(|&len| len > 12)
-                        .sum();
-                    long_bytes.saturating_mul(4) >= data_scratch.len().saturating_mul(3)
-                } else {
-                    false
-                };
-
-                if use_direct_transfer {
+                // Use single-pass L1-tiled `range_views` for standard batch reads (`to_read >= 256`),
+                // eliminating the intermediate `offsets_scratch` allocation and cold-cache second pass.
+                // Keep staging for tiny sparse reads (`to_read < 256`) to avoid buffer fragmentation.
+                if to_read >= 256 {
                     output.flush_staging();
                     let buffer_id = output.buffers.len() as u32;
-                    for pair in offsets_scratch.windows(2) {
-                        let s = pair[0] as usize;
-                        let e = pair[1] as usize;
-                        output
-                            .views
-                            .push(make_view(&data_scratch[s..e], buffer_id, pair[0]));
+                    let has_outlined = if output.views.is_empty() {
+                        page.decode()
+                            .range_views(start..end, buffer_id, data_scratch, &mut output.views)
+                            .map_err(|e| general_err!("FRSE decode error: {e}"))?
+                    } else {
+                        let outlined = page
+                            .decode()
+                            .range_views(start..end, buffer_id, data_scratch, views_scratch)
+                            .map_err(|e| general_err!("FRSE decode error: {e}"))?;
+                        output.views.extend_from_slice(views_scratch);
+                        outlined
+                    };
+
+                    if self.validate_utf8 {
+                        let slice_start = output.views.len() - to_read;
+                        validate_utf8_views(
+                            &output.views[slice_start..],
+                            data_scratch,
+                            has_outlined,
+                        )?;
                     }
-                    let data = std::mem::take(data_scratch);
-                    let actual_block_id = output.append_block(Buffer::from_vec(data));
-                    assert_eq!(actual_block_id, buffer_id);
+
+                    if has_outlined {
+                        if i32::try_from(data_scratch.len()).is_err() {
+                            return Err(general_err!(
+                                "Invalid FRSE page: decoded view buffer exceeds i32::MAX"
+                            ));
+                        }
+                        let data = std::mem::take(data_scratch);
+                        let actual_block_id = output.append_block(Buffer::from_vec(data));
+                        assert_eq!(actual_block_id, buffer_id);
+                    }
                 } else {
+                    page.decode()
+                        .range(start..end, data_scratch, offsets_scratch)
+                        .map_err(|e| general_err!("FRSE decode error: {e}"))?;
+
+                    if self.validate_utf8 {
+                        super::byte_array::validate_utf8_offsets(data_scratch, offsets_scratch)?;
+                    }
+
+                    output.views.reserve(to_read);
                     for pair in offsets_scratch.windows(2) {
                         let s = pair[0] as usize;
                         let e = pair[1] as usize;
@@ -1168,6 +1223,120 @@ impl ByteViewArrayDecoderFrse {
             }
         }
 
+        self.offset += to_read;
+        Ok(to_read)
+    }
+
+    fn skip(&mut self, to_skip: usize) -> Result<usize> {
+        let remaining = self.row_count.saturating_sub(self.offset);
+        let skipped = to_skip.min(remaining);
+        self.offset += skipped;
+        Ok(skipped)
+    }
+}
+
+enum FsstOrOnPairPage {
+    Fsst(crate::encodings::decoding::fsst_onpair_decoder::FsstPage),
+    OnPair(crate::encodings::decoding::fsst_onpair_decoder::OnPairPage),
+}
+
+/// Decoder from [`Encoding::FSST`] or [`Encoding::ONPAIR`] to [`ViewBuffer`].
+pub struct ByteViewArrayDecoderFsstOnPair {
+    page: FsstOrOnPairPage,
+    validate_utf8: bool,
+    offset: usize,
+    row_count: usize,
+    data_scratch: Vec<u8>,
+    offsets_scratch: Vec<u32>,
+}
+
+impl ByteViewArrayDecoderFsstOnPair {
+    fn new_fsst(
+        data: Bytes,
+        num_levels: usize,
+        num_values: Option<usize>,
+        validate_utf8: bool,
+    ) -> Result<Self> {
+        let page = crate::encodings::decoding::fsst_onpair_decoder::FsstPage::open(
+            data, num_levels, num_values,
+        )?;
+        let row_count = page.num_rows;
+        Ok(Self {
+            page: FsstOrOnPairPage::Fsst(page),
+            validate_utf8,
+            offset: 0,
+            row_count,
+            data_scratch: Vec::new(),
+            offsets_scratch: Vec::new(),
+        })
+    }
+
+    fn new_onpair(
+        data: Bytes,
+        num_levels: usize,
+        num_values: Option<usize>,
+        validate_utf8: bool,
+    ) -> Result<Self> {
+        let page = crate::encodings::decoding::fsst_onpair_decoder::OnPairPage::open(
+            data, num_levels, num_values,
+        )?;
+        let row_count = page.num_rows;
+        Ok(Self {
+            page: FsstOrOnPairPage::OnPair(page),
+            validate_utf8,
+            offset: 0,
+            row_count,
+            data_scratch: Vec::new(),
+            offsets_scratch: Vec::new(),
+        })
+    }
+
+    fn read(&mut self, output: &mut ViewBuffer, len: usize) -> Result<usize> {
+        let remaining = self.row_count.saturating_sub(self.offset);
+        let to_read = len.min(remaining);
+        if to_read == 0 {
+            return Ok(0);
+        }
+        let start = self.offset;
+        let end = self.offset + to_read;
+        match &mut self.page {
+            FsstOrOnPairPage::Fsst(p) => {
+                p.decode_range(start, end, &mut self.data_scratch, &mut self.offsets_scratch)?;
+            }
+            FsstOrOnPairPage::OnPair(p) => {
+                p.decode_range(start, end, &mut self.data_scratch, &mut self.offsets_scratch)?;
+            }
+        }
+        if self.validate_utf8 {
+            super::byte_array::validate_utf8_offsets(&self.data_scratch, &self.offsets_scratch)?;
+        }
+        output.views.reserve(to_read);
+        if to_read >= 256 && i32::try_from(self.data_scratch.len()).is_ok() {
+            let mut any_long = false;
+            output.flush_staging();
+            let buffer_id = output.buffers.len() as u32;
+            for pair in self.offsets_scratch.windows(2) {
+                let s = pair[0] as usize;
+                let e = pair[1] as usize;
+                if e - s > 12 {
+                    any_long = true;
+                }
+                output
+                    .views
+                    .push(make_view(&self.data_scratch[s..e], buffer_id, pair[0]));
+            }
+            if any_long {
+                let data = std::mem::take(&mut self.data_scratch);
+                let actual_block_id = output.append_block(Buffer::from_vec(data));
+                assert_eq!(actual_block_id, buffer_id);
+            }
+        } else {
+            for pair in self.offsets_scratch.windows(2) {
+                let s = pair[0] as usize;
+                let e = pair[1] as usize;
+                output.append_value(&self.data_scratch[s..e])?;
+            }
+        }
         self.offset += to_read;
         Ok(to_read)
     }
